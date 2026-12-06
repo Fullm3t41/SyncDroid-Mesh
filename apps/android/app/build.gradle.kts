@@ -16,8 +16,8 @@ android {
         applicationId = "com.syncdroid.app"
         minSdk = 29
         targetSdk = 36
-        versionCode = 27
-        versionName = "1.2.20"
+        versionCode = 28
+        versionName = "1.2.21"
 
         manifestPlaceholders["appAuthRedirectScheme"] = "com.syncdroid.app"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

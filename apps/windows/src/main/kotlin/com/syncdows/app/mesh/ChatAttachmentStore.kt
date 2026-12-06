@@ -82,16 +82,29 @@ class ChatAttachmentStore(
             Files.move(temporary, destination, StandardCopyOption.REPLACE_EXISTING)
         } finally { Files.deleteIfExists(temporary) }
     }
-    suspend fun serve(connection: AuthenticatedPeerConnection, request: FileTransferMessage.AttachmentRequest, onBytes: (Long) -> Unit = {}) {
-        val profile = store.profile(); val message = profile?.let { store.chatMessage(it.groupId, request.messageId) }
-        val attachment = message?.attachment; val source = message?.let(::localPath)
-        if (attachment == null || source == null || !attachment.contentSha256.equals(request.contentSha256, true)) {
-            connection.send(FileTransferWireCodec.encode(FileTransferMessage.Error("Requested chat attachment is unavailable"))); return
+
+    suspend fun serve(
+        connection: AuthenticatedPeerConnection,
+        request: FileTransferMessage.AttachmentRequest,
+        onBytes: (Long) -> Unit = {},
+        onStart: (String) -> Unit = {},
+    ) {
+        val profile = store.profile()
+        val message = profile?.let { store.chatMessage(it.groupId, request.messageId) }
+        val attachment = message?.attachment
+        val source = message?.let(::localPath)
+        if (
+            attachment == null || source == null ||
+            !attachment.contentSha256.equals(request.contentSha256, true)
+        ) {
+            connection.send(FileTransferWireCodec.encode(FileTransferMessage.Error("Requested chat attachment is unavailable")))
+            return
         }
         // The cached copy can change after it was shared; never send other content than the message describes.
         if (Files.size(source) != attachment.sizeBytes) {
             connection.send(FileTransferWireCodec.encode(FileTransferMessage.Error("Requested chat attachment is unavailable"))); return
         }
+        onStart(attachment.fileName)
         connection.send(FileTransferWireCodec.encode(FileTransferMessage.FileStart(attachment.sizeBytes, message.createdAtMillis)))
         Files.newInputStream(source).buffered().use { input ->
             val buffer = ByteArray(CHUNK_SIZE); var sequence = 0; var sent = 0L

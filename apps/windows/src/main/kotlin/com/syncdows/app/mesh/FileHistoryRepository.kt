@@ -132,7 +132,8 @@ class FileHistoryRepository(
         }
         // The index can lag behind the disk, so the applier also refuses to replace a file created
         // at this path since the last scan.
-        val onDisk = com.syncdroid.shared.sync.ExpectedFileContent(current?.takeUnless { it.deleted }?.contentSha256)
+        val excludedHere = store.localActiveSyncException(folder.folderId, event.relativePath, localDeviceId)
+        val onDisk = com.syncdroid.shared.sync.ExpectedFileContent(current?.takeUnless { it.deleted || excludedHere }?.contentSha256)
         FileInputStream(archive.toFile()).use { input ->
             AtomicFileApplier(Path.of(requireNotNull(folder.localPath)), onDisk).apply(
                 event.relativePath,

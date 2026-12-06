@@ -1,5 +1,13 @@
 package com.syncdows.app.mesh
 
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
+import com.syncdroid.shared.sync.FolderTransferEntry
+import com.syncdroid.shared.sync.RecentFileTransfer
+import kotlinx.coroutines.flow.update
+import com.syncdroid.shared.sync.formatTransferRate
+import com.syncdroid.shared.sync.LiveFileTransfer
 import com.syncdroid.shared.protocol.PairingCompletionMessage
 import com.syncdroid.shared.sync.MeshRouteCandidate
 import com.syncdroid.shared.sync.initialMeshFanoutTargets
@@ -81,6 +89,8 @@ class MeshRuntime(
     private val lanMeshPeers = MutableStateFlow<Map<String, DiscoveredPeer>>(emptyMap())
     private val mutableState = MutableStateFlow(MeshRuntimeState())
     val state: StateFlow<MeshRuntimeState> = mutableState.asStateFlow()
+    private val mutableFileTransfers = MutableStateFlow<Map<String, LiveFileTransfer>>(emptyMap())
+    val fileTransfers = mutableFileTransfers.asStateFlow()
     private var pairingServer: MeshPeerServer? = null
     private var meshServer: MeshPeerServer? = null
     private var meshLanDiscovery: MeshLanDiscovery? = null
@@ -535,6 +545,26 @@ class MeshRuntime(
         return chatAttachments.localPath(message)
     }
 
+    fun recentTransfers(folderId: String) = combine(
+        store.transferHistoryRevision,
+        state.map { it.fileHistory }.distinctUntilChanged(),
+    ) { _, _ ->
+        store.recentTransfers(folderId).map { transfer ->
+            val current = store.fileVersion(folderId, transfer.path)
+            FolderTransferEntry(transfer, current != null && !current.deleted &&
+                current.contentSha256 == transfer.contentSha256 &&
+                !store.localActiveSyncException(folderId, transfer.path, identity.deviceId))
+        }
+    }.flowOn(kotlinx.coroutines.Dispatchers.IO)
+
+    suspend fun removeTransferredCopy(transfer: RecentFileTransfer) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        syncMutex.withLock {
+            val engine = FileSyncEngine(store, identity, requireNotNull(store.profile()))
+            engine.deleteFromThisDevice(transfer.folderId, transfer.path, transfer.contentSha256)
+            refresh("File removed from this device")
+        }
+    }
+
     suspend fun filesForManagement(folderId: String): List<ManagedFile> = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         syncMutex.withLock { FileSyncEngine(store, identity, requireNotNull(store.profile())).managedFiles(folderId) }
     }
@@ -806,6 +836,11 @@ class MeshRuntime(
                         identity = identity,
                         profile = profile,
                         updateCache = updateCache,
+                        onFileTransfer = { file ->
+                            mutableFileTransfers.update { active ->
+                                if (file == null) active - remoteId else active + (remoteId to file)
+                            }
+                        },
                         onBytesTransferred = { bytes ->
                             transferred += bytes
                             val seconds = ((System.nanoTime() - startedAt) / 1_000_000_000.0).coerceAtLeast(0.1)
@@ -1149,13 +1184,6 @@ private data class PairingCodeOffer(
             )
         }
     }
-}
-
-private fun formatTransferRate(bytesPerSecond: Long): String = when {
-    bytesPerSecond >= 1024L * 1024L * 1024L -> "%.1f GB/s".format(bytesPerSecond / (1024.0 * 1024 * 1024))
-    bytesPerSecond >= 1024L * 1024L -> "%.1f MB/s".format(bytesPerSecond / (1024.0 * 1024))
-    bytesPerSecond >= 1024L -> "%.0f KB/s".format(bytesPerSecond / 1024.0)
-    else -> "$bytesPerSecond B/s"
 }
 
 internal fun Throwable.isTransientPeerAvailabilityFailure(): Boolean =

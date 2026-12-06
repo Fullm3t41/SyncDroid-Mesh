@@ -1,7 +1,10 @@
 package com.syncdows.app.mesh
 
 import com.syncdows.app.platform.WindowsAppPaths
-
+import com.syncdroid.shared.sync.RecentFileTransfer
+import com.syncdroid.shared.sync.FileTransferMonitor
+import com.syncdroid.shared.sync.LiveFileTransfer
+import com.syncdroid.shared.sync.TransferDirection
 import com.syncdroid.shared.protocol.FileTransferMessage
 import com.syncdroid.shared.protocol.MESH_SESSION_BUSY_REASON
 import com.syncdroid.shared.protocol.MeshSessionMessage
@@ -82,7 +85,15 @@ class MeshFileSyncSession(
     private val onBytesTransferred: (Long) -> Unit = {},
     private val onIncomingTransferPlanned: (Long) -> Unit = {},
     private val onIncomingBytesTransferred: (Long) -> Unit = {},
+    onFileTransfer: (LiveFileTransfer?) -> Unit = {},
 ) {
+    private val fileTransfer = FileTransferMonitor(onChange = onFileTransfer)
+
+    private fun recordPayload(bytes: Long) {
+        fileTransfer.record(bytes)
+        onBytesTransferred(bytes)
+    }
+
     private val history = FileHistoryRepository(store, identity.deviceId)
     private val chatAttachments = ChatAttachmentStore(store)
 
@@ -92,7 +103,10 @@ class MeshFileSyncSession(
         return result
     }
 
-    suspend fun runFiles(connection: AuthenticatedPeerConnection, remoteDeviceId: String): MeshFileSyncResult {
+    suspend fun runFiles(connection: AuthenticatedPeerConnection, remoteDeviceId: String): MeshFileSyncResult =
+        fileTransfer.duringSession { exchangeFiles(connection, remoteDeviceId) }
+
+    private suspend fun exchangeFiles(connection: AuthenticatedPeerConnection, remoteDeviceId: String): MeshFileSyncResult {
         history.cleanupExpired()
         cleanupStaleTransfers(store, transferCache())
         val metadataCountBefore = store.exportBundle().replicatedItemCount()
@@ -154,14 +168,10 @@ class MeshFileSyncSession(
         val appliedChangeCount = if (identity.deviceId < remoteDeviceId) {
             val count = downloadPhase(connection, remoteDeviceId, prepared, missingAttachments, engine)
             connection.send(MeshSessionCodec.encode(MeshSessionMessage.PhaseDone))
-            val sent = serveRequests(connection, remoteRequests, engine)
-            connection.receiveSession<MeshSessionMessage.PhaseDone>()
-            sent.forEach { store.noteFileSynced(it) }
+            serveRequests(connection, remoteRequests, engine, remoteDeviceId)
             count
         } else {
-            val sent = serveRequests(connection, remoteRequests, engine)
-            connection.receiveSession<MeshSessionMessage.PhaseDone>()
-            sent.forEach { store.noteFileSynced(it) }
+            serveRequests(connection, remoteRequests, engine, remoteDeviceId)
             val count = downloadPhase(connection, remoteDeviceId, prepared, missingAttachments, engine)
             connection.send(MeshSessionCodec.encode(MeshSessionMessage.PhaseDone))
             count
@@ -194,7 +204,7 @@ class MeshFileSyncSession(
         engine: FileSyncEngine,
     ): Int {
         val onIncomingBytes: (Long) -> Unit = { bytes ->
-            onBytesTransferred(bytes)
+            recordPayload(bytes)
             onIncomingBytesTransferred(bytes)
         }
         val acknowledgementBlocked = mutableSetOf<String>()
@@ -214,6 +224,10 @@ class MeshFileSyncSession(
                         return@forEach
                     }
                     val applier = AtomicFileApplier(root, plan.expectedContent())
+                    if (!plan.remote.deleted && prepared.requestCount > 0) {
+                        fileTransfer.start(folderId, plan.relativePath, TransferDirection.Receiving,
+                            plan.remote.sizeBytes, plan.remote.sizeBytes - prepared.expectedBytes)
+                    }
                     val localBefore = store.fileVersion(folderId, plan.remote.relativePath)
                     if (plan.remote.deleted) {
                         if (plan.remote.purgeRecovery) {
@@ -249,6 +263,7 @@ class MeshFileSyncSession(
                             plan.relativePath,
                         )
                     }
+                    fileTransfer.clear()
                     if (plan.conflictResolution != null) {
                         store.finalizeConflictResolution(plan.conflictResolution, plan.remote, identity.deviceId)
                     } else {
@@ -256,6 +271,10 @@ class MeshFileSyncSession(
                     }
                     appliedChangeCount++
                     if (!plan.remote.deleted) {
+                        if (prepared.requestCount > 0) {
+                            store.recordTransfer(RecentFileTransfer(folderId, plan.relativePath, remoteDeviceId,
+                                TransferDirection.Receiving, plan.remote.sizeBytes, plan.remote.contentSha256))
+                        }
                         history.recordSynced(plan.remote.copy(relativePath = plan.relativePath))
                         store.fileVersion(folderId, plan.relativePath)?.let { store.noteFileSynced(it) }
                     }
@@ -263,8 +282,10 @@ class MeshFileSyncSession(
             }
         }
         attachmentDownloads.forEach { message ->
+            message.attachment?.let { fileTransfer.start(message.messageId, it.fileName, TransferDirection.Receiving, it.sizeBytes, folderId = null) }
             runCatching { chatAttachments.receive(connection, message, onIncomingBytes) }
                 .onFailure { if (it is CancellationException) throw it }
+            fileTransfer.clear()
         }
         return appliedChangeCount
     }
@@ -273,12 +294,29 @@ class MeshFileSyncSession(
         connection: AuthenticatedPeerConnection,
         requestCount: Int,
         engine: FileSyncEngine,
-    ): Set<FileVersion> {
-        val sent = mutableSetOf<FileVersion>()
+        remoteDeviceId: String,
+    ) {
+        var previous: FileVersion? = null
+        fun acknowledgePrevious() {
+            previous?.let { file ->
+                store.noteFileSynced(file)
+                store.recordTransfer(RecentFileTransfer(file.folderId, file.relativePath, remoteDeviceId,
+                    TransferDirection.Sending, file.sizeBytes, file.contentSha256))
+            }
+            previous = null
+        }
         repeat(requestCount) {
             val request = FileTransferWireCodec.decode(connection.receive())
+            // A new request follows successful application of the previous file. Blocks of one file share a receipt.
+            if (request !is FileTransferMessage.BlockRequest || previous?.let {
+                    it.folderId == request.folderId && it.relativePath == request.relativePath &&
+                        it.contentSha256 == request.contentSha256
+                } != true) acknowledgePrevious()
             if (request is FileTransferMessage.AttachmentRequest) {
-                chatAttachments.serve(connection, request, onBytesTransferred)
+                chatAttachments.serve(connection, request, ::recordPayload, onStart = { name ->
+                    fileTransfer.start(request.messageId, name, TransferDirection.Sending, folderId = null)
+                })
+                fileTransfer.clear()
                 return@repeat
             }
             val folderId = when (request) {
@@ -296,11 +334,15 @@ class MeshFileSyncSession(
                     else -> null
                 }
                 val file = path?.let { store.fileVersion(requireNotNull(folderId), it) }
-                PeerFileServer(store, root, onBytesTransferred).serve(connection, request)
-                if (file != null && !file.deleted) sent += file
+                fileTransfer.startSending(request, file?.sizeBytes)
+                PeerFileServer(store, root, ::recordPayload).serve(connection, request)
+                if (request is FileTransferMessage.WholeFileRequest) fileTransfer.clear()
+                previous = file?.takeUnless { it.deleted }
             }
         }
-        return sent
+        fileTransfer.clear()
+        connection.receiveSession<MeshSessionMessage.PhaseDone>()
+        acknowledgePrevious()
     }
 
     private fun transferCache(): java.nio.file.Path = WindowsAppPaths.transfers

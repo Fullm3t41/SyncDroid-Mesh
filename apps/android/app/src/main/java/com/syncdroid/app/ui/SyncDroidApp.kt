@@ -1933,7 +1933,10 @@ private fun SyncScreen(
     modifier: Modifier = Modifier,
 ) {
     val liveFolders = fileTransfers.values.mapNotNullTo(mutableSetOf()) { it.folderId }
-    val remainingFolders = folders.filter { it.status != SaveStatus.Configure && it.status != SaveStatus.Declined && it.meshFolderId !in liveFolders }
+    val configured = folders.filter { it.status != SaveStatus.Configure && it.status != SaveStatus.Declined }
+        .sortedByDescending { it.meshFolderId in liveFolders }
+    val configuredIds = configured.mapTo(mutableSetOf()) { it.meshFolderId }
+    val deviceNames = peers.associate { it.deviceId to it.name }
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 22.dp),
@@ -1954,14 +1957,33 @@ private fun SyncScreen(
                 }
             }
         }
-        fileTransfers.entries.sortedByDescending { entry -> folders.find { it.meshFolderId == entry.value.folderId }?.lastFileSyncMillis }
-            .forEach { (peerId, transfer) ->
-                item(key = peerId) {
-                    val folder = folders.find { it.meshFolderId == transfer.folderId }
-                    FileTransferCard(transfer, peers.find { it.deviceId == peerId }?.name ?: peerId.take(8),
-                        folder?.game ?: if (transfer.folderId == null) "Chat attachments" else "Shared folder")
+        fileTransfers.filterValues { it.folderId !in configuredIds }.forEach { (peerId, transfer) ->
+            item(key = "transfer:$peerId") {
+                FileTransferCard(transfer, deviceNames[peerId] ?: peerId.take(8),
+                    if (transfer.folderId == null) "Chat attachments" else "Shared folder")
+            }
+        }
+        if (configured.isNotEmpty()) {
+            item { SectionLabel("ACTIVE FOLDERS") }
+            items(configured, key = { it.meshFolderId }) { folder ->
+                Surface(color = MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(15.dp)) {
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 15.dp, vertical = 13.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            Spacer(Modifier.width(11.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(folder.game, style = MaterialTheme.typography.titleMedium)
+                                Text(folder.updatedOn, style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                        FolderLiveTransfers(folder.meshFolderId, fileTransfers, deviceNames)
+                    }
                 }
             }
+        } else if (folders.isEmpty()) {
+            item { EmptyStateCard("No folders yet", "Add a folder to start building this mesh.") }
+        }
         item { LocalMeshHeader(syncAllowed, wifiGateEnabled, currentSsid, peers.count { it.online }) }
         if (peers.isEmpty()) {
             item {
@@ -1992,38 +2014,6 @@ private fun SyncScreen(
                     alert = reviewCount > 0,
                     onClick = onReviewConflicts.takeIf { reviewCount > 0 },
                 )
-            }
-        }
-        if (folders.isEmpty()) {
-            item { EmptyStateCard("No folders yet", "Add a folder to start building this mesh.") }
-        } else if (remainingFolders.isNotEmpty()) {
-            item {
-                SectionLabel(if (liveFolders.isEmpty()) "ACTIVE FOLDERS" else "OTHER ACTIVE FOLDERS")
-                Spacer(Modifier.height(8.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    remainingFolders.forEach { folder ->
-                        Surface(
-                            color = MaterialTheme.colorScheme.surface,
-                            shape = RoundedCornerShape(15.dp),
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 15.dp, vertical = 13.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Icon(Icons.Rounded.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                                Spacer(Modifier.width(11.dp))
-                                Column(Modifier.weight(1f)) {
-                                    Text(folder.game, style = MaterialTheme.typography.titleMedium)
-                                    Text(
-                                        folder.updatedOn,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
             }
         }
     }

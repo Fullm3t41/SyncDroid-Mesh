@@ -205,6 +205,34 @@ class UiWorkflowTest {
         saveScreenshot("mesh-large-text")
     }
 
+    @Test fun syncControlsStayInPlaceAndActiveFolderStaysVisibleDuringTransfer() = runComposeUiTest {
+        var transfers by mutableStateOf(emptyMap<String, LiveFileTransfer>())
+        val folder = MeshFolder("saves", "group", "Game saves", emptyList(), emptyList(), "odin",
+            LocalFolderBindingState.CONFIGURED, "/saves")
+        setContent { ReviewSurface {
+            SyncScreen("Desktop", listOf(MeshPeer("odin", "Odin", true)), listOf(folder), "My mesh",
+                "Ready to sync", false, true, {}, {}, {}, {}, {}, fileTransfers = transfers)
+        } }
+        val sync = onNodeWithText("Sync now")
+        val close = onNodeWithText("Close to menu bar")
+        fun actionBounds() = listOf(sync, close).map { it.fetchSemanticsNode().boundsInRoot }
+        val idleBounds = actionBounds()
+        sync.assertIsEnabled()
+        runOnIdle { transfers = mapOf("odin" to LiveFileTransfer("nested/slot.sav", TransferDirection.Receiving,
+            2_097_152L, "saves", 100L, 50L)) }
+        sync.assertIsNotEnabled()
+        close.assertIsEnabled()
+        assertEquals(idleBounds, actionBounds())
+        onNodeWithText("ACTIVE FOLDERS").assertIsDisplayed()
+        onNodeWithText("Game saves").assertIsDisplayed()
+        onNodeWithText("nested/slot.sav").assertIsDisplayed()
+        onNodeWithText("50%", substring = true).assertIsDisplayed()
+        runOnIdle { transfers = emptyMap() }
+        sync.assertIsEnabled()
+        assertEquals(idleBounds, actionBounds())
+        onNodeWithText("Game saves").assertIsDisplayed()
+    }
+
     @Test fun syncActionsFitANarrowWindowWithLargeText() = runComposeUiTest {
         setContent { ReviewSurface(width = 420, fontScale = 1.5f) {
             SyncScreen("My computer", emptyList(), emptyList(), "Family mesh",
