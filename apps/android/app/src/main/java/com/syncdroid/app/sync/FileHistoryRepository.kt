@@ -1,5 +1,10 @@
 package com.syncdroid.app.sync
 
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
+import com.syncdroid.app.cloud.CloudTransferGate
+import com.syncdroid.shared.sync.RecentFileTransfer
 import androidx.room.withTransaction
 import android.content.Context
 import android.net.Uri
@@ -65,6 +70,55 @@ class FileHistoryRepository(
             if (archived.newlyCreated) activityDao.insert(archived.event)
         }
     }
+
+    suspend fun removeTransferredCopy(transfer: RecentFileTransfer, exceptions: FolderExceptionRepository) =
+        withContext(Dispatchers.IO) {
+            CloudTransferGate.cloud {
+                val binding = requireNotNull(syncDao.getBinding(transfer.folderId, localDeviceId)) {
+                    "This folder is no longer configured on this device"
+                }
+                val version = syncDao.fileVersion(transfer.folderId, transfer.path)
+                require(version != null && !version.deleted && version.contentSha256 == transfer.contentSha256) {
+                    "This copy has changed or was already removed"
+                }
+                openFile(binding, transfer.path).close()
+                val alreadyExcluded = transfer.path in exceptions.locallyActivePaths(transfer.folderId)
+                database.withTransaction {
+                    if (!alreadyExcluded) exceptions.record(transfer.folderId, transfer.path)
+                    // Have peers replace their cached index so this device stops offering its absent copy.
+                    syncDao.folderIndexState(transfer.folderId, localDeviceId)?.let { state ->
+                        syncDao.upsertFolderIndexState(state.copy(indexEpoch =
+                            (UUID.randomUUID().mostSignificantBits and Long.MAX_VALUE).coerceAtLeast(1)))
+                    }
+                }
+                try {
+                    deleteWithRecovery(binding, listOf(version))
+                } catch (error: Exception) {
+                    withContext(NonCancellable) {
+                        if (!alreadyExcluded && runCatching { openFile(binding, transfer.path).close() }.isSuccess) {
+                            exceptions.undo(transfer.folderId, transfer.path)
+                        }
+                    }
+                    throw error
+                }
+            }
+        }
+
+    suspend fun allowFileSyncAgain(folderId: String, path: String, exceptions: FolderExceptionRepository) =
+        withContext(Dispatchers.IO) {
+            CloudTransferGate.cloud {
+                val binding = requireNotNull(syncDao.getBinding(folderId, localDeviceId))
+                val location = requireNotNull(binding.localLocation)
+                val present = if (location.startsWith("content://", true)) {
+                    DocumentTreeFileApplier(appContext, Uri.parse(location)).open(path)?.use { true } ?: false
+                } else safeTarget(File(location), path).exists()
+                database.withTransaction {
+                    if (!present) syncDao.forgetExcludedVersion(folderId, path)
+                    syncDao.requestPeerIndexesAgain(folderId, localDeviceId)
+                    exceptions.undo(folderId, path)
+                }
+            }
+        }
 
     suspend fun deleteFromAllDevices(binding: LocalFolderBindingEntity, paths: List<String>, permanent: Boolean = false) {
         require(paths.isNotEmpty()) { "Select a file" }
@@ -140,7 +194,9 @@ class FileHistoryRepository(
         val expectedHash = requireNotNull(event.contentSha256)
         // The index can lag behind the disk, so the applier also refuses to replace a file created
         // at this path since the last scan.
-        val onDisk = com.syncdroid.shared.sync.ExpectedFileContent(current?.takeUnless { it.deleted }?.contentSha256)
+        val excludedHere = syncDao.syncExceptionEventsForPath(folderId, relativePath)
+            .filter { it.signerDeviceId == localDeviceId }.latestForSigner()?.active == true
+        val onDisk = com.syncdroid.shared.sync.ExpectedFileContent(current?.takeUnless { it.deleted || excludedHere }?.contentSha256)
         FileInputStream(recoveryFile).use { input ->
             fileApplier(binding, onDisk).apply(relativePath, input, expectedHash, event.modifiedAtMillis)
         }

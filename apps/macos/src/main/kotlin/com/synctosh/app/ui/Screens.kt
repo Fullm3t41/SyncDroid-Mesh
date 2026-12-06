@@ -1,5 +1,6 @@
 package com.synctosh.app.ui
 
+import com.syncdroid.shared.sync.LiveFileTransfer
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -136,6 +137,7 @@ fun SyncScreen(
     onCloseToNotificationBar: () -> Unit,
     onStartMesh: () -> Unit,
     onJoinMesh: () -> Unit,
+    fileTransfers: Map<String, LiveFileTransfer> = emptyMap(),
 ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth >= WIDE_SCREEN_BREAKPOINT
@@ -146,7 +148,13 @@ fun SyncScreen(
         ) {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(runtimeStatus, style = MaterialTheme.typography.displaySmall)
+                    Text(if (fileTransfers.isEmpty()) runtimeStatus else "Sync in progress", style = MaterialTheme.typography.displaySmall)
+                    fileTransfers.forEach { (peerId, transfer) ->
+                        Column {
+                            Text(transfer.path, style = MaterialTheme.typography.titleMedium)
+                            Text(transfer.detail(peers.find { it.deviceId == peerId }?.name ?: peerId), style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
                     Text(
                         meshName?.let { "Connected to $it." } ?: "Start a new mesh for your devices, or join one using a pairing code.",
                         style = MaterialTheme.typography.bodyLarge,
@@ -306,6 +314,9 @@ fun FoldersScreen(
     loadManagedFiles: suspend (String) -> List<com.synctosh.app.mesh.ManagedFile>,
     onDeleteFile: suspend (String, String, Boolean) -> Unit,
     onRestoreFile: suspend (String, String) -> Unit,
+    activeFolders: Set<String> = emptySet(),
+    liveDetails: @Composable (MeshFolder) -> Unit = {},
+    recentDetails: @Composable (MeshFolder) -> Unit = {},
 ) {
     var manageFolder by remember { mutableStateOf<MeshFolder?>(null) }
     manageFolder?.let { folder ->
@@ -384,29 +395,27 @@ fun FoldersScreen(
                         )
                     } else {
                         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            folders.forEach { folder ->
-                                MeshFolderCard(
-                                    folder,
-                                    cloudPolicy,
-                                    onConfigureFolder,
-                                    onDeclineFolder,
-                                    onOpenFolder,
-                                    onCloudFolderChanged,
-                                    { manageFolder = it },
-                                )
+                            folders.sortedByDescending { it.folderId in activeFolders }.forEach { folder ->
+                                androidx.compose.runtime.key(folder.folderId) {
+                                    MeshFolderCard(
+                                        folder, cloudPolicy, onConfigureFolder, onDeclineFolder,
+                                        onOpenFolder, onCloudFolderChanged, { manageFolder = it },
+                                        liveDetails, recentDetails,
+                                    )
+                                }
                             }
                         }
                     }
                 }
                 if (wide) {
                     Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.Top) {
+                        Box(Modifier.weight(1.3f)) { folderList() }
                         Box(Modifier.weight(1f)) { accessCard() }
-                        Box(Modifier.weight(1f)) { folderList() }
                     }
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                        accessCard()
                         folderList()
+                        accessCard()
                     }
                 }
             }
@@ -435,6 +444,8 @@ private fun MeshFolderCard(
     onOpenFolder: (MeshFolder) -> Unit,
     onCloudFolderChanged: (String, Boolean) -> Unit,
     onManageFiles: (MeshFolder) -> Unit,
+    liveDetails: @Composable (MeshFolder) -> Unit,
+    recentDetails: @Composable (MeshFolder) -> Unit,
 ) {
     var expanded by remember(folder.folderId) { mutableStateOf(false) }
     val summary = when (folder.bindingState) {
@@ -445,9 +456,12 @@ private fun MeshFolderCard(
     ExpandableInfoCard(
         title = folder.displayName,
         summary = summary,
+        alwaysVisible = { liveDetails(folder) },
         expanded = expanded,
         onToggle = { expanded = !expanded },
     ) {
+        recentDetails(folder)
+        Spacer(Modifier.height(14.dp))
         val filters = buildList {
             if (folder.includePatterns.isNotEmpty()) add("Include: ${folder.includePatterns.joinToString()}")
             if (folder.excludePatterns.isNotEmpty()) add("Exclude: ${folder.excludePatterns.joinToString()}")
@@ -785,7 +799,7 @@ fun ChatScreen(
                                 modifier = Modifier.fillMaxWidth(0.82f),
                                 horizontalAlignment = if (ours) Alignment.End else Alignment.Start,
                             ) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                                     Text(author, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                                     Text(
                                         CHAT_TIME_FORMAT.format(

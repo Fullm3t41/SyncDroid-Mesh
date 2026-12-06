@@ -1,5 +1,6 @@
 package com.syncdroid.app.sync
 
+import kotlinx.coroutines.flow.map
 import androidx.room.withTransaction
 import com.syncdroid.app.data.SyncDroidDatabase
 import com.syncdroid.app.data.SyncExceptionEntity
@@ -30,13 +31,11 @@ class FolderExceptionRepository(
         createAndApply(folderId, relativePath, active = false, nowMillis)
 
     suspend fun locallyActivePaths(folderId: String, deviceId: String = signer.deviceId): Set<String> =
-        syncDao.activeExceptions(folderId).mapTo(mutableSetOf(), SyncExceptionEntity::relativePath).let { globallyActive ->
-            syncDao.syncExceptionEventsForDevice(folderId, deviceId)
-                .groupBy(SyncExceptionEventEntity::relativePath)
-                .mapNotNullTo(mutableSetOf()) { (path, events) ->
-                    path.takeIf { path in globallyActive && events.latestForSigner()?.active == true }
-                }
-        }
+        syncDao.syncExceptionEventsForDevice(folderId, deviceId).activePathsForDevice(deviceId)
+
+    fun observeLocalExceptions() = syncDao.observeExceptionEventsForDevice(signer.deviceId).map { events ->
+        events.groupBy { it.folderId to it.relativePath }.values.mapNotNull { it.latestForSigner()?.takeIf { event -> event.active } }
+    }
 
     suspend fun recordLocalAbsenceIfNeeded(
         folderId: String,

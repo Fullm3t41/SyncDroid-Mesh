@@ -11,9 +11,9 @@ object CloudTransferGate {
     private var meshSessions = 0
     private var cloudRequested = false
 
-    suspend fun <T> mesh(block: suspend () -> T): T {
+    suspend fun <T : Any> tryMesh(block: suspend () -> T): T? {
         synchronized(lock) {
-            check(!cloudRequested) { "Cloud sync is active; mesh files will retry shortly" }
+            if (cloudRequested) return null
             meshSessions++
         }
         return try { block() } finally { synchronized(lock) { meshSessions-- } }

@@ -1,5 +1,14 @@
 package com.synctosh.app.ui
 
+import com.synctosh.app.mesh.LocalFolderBindingState
+import com.synctosh.app.mesh.MeshFolder
+import kotlinx.coroutines.flow.flowOf
+import com.syncdroid.shared.ui.FolderTransferHistory
+import com.syncdroid.shared.ui.FolderLiveTransfers
+import com.syncdroid.shared.sync.TransferDirection
+import com.syncdroid.shared.sync.RecentFileTransfer
+import com.syncdroid.shared.sync.FolderTransferEntry
+import com.syncdroid.shared.sync.LiveFileTransfer
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Surface
 import androidx.compose.material3.MaterialTheme
@@ -112,6 +121,30 @@ class UiWorkflowTest {
         runOnIdle { hasMesh = true }
         onNodeWithText("Add", substring = false).performClick()
         runOnIdle { assertTrue(added) }
+    }
+
+    @Test fun folderTransferRemainsVisibleWhenCollapsedAndHistoryOpensAboveSettings() = runComposeUiTest {
+        val peers = mapOf("odin" to "Odin2 Mini")
+        val file = LiveFileTransfer("saves/slot-01.sav", TransferDirection.Receiving, 2_097_152, "saves", 16_777_216, 8_388_608)
+        val recent = RecentFileTransfer("saves", "profiles/player-one.sav", "odin", TransferDirection.Receiving, 4096, "hash")
+        val rows = flowOf(listOf(FolderTransferEntry(recent, true)))
+        var removed: RecentFileTransfer? = null
+        val folder = MeshFolder("saves", "group", "Game saves", emptyList(), emptyList(), "odin",
+            LocalFolderBindingState.CONFIGURED, "/Users/test/Game saves")
+        setContent { ReviewSurface {
+            FoldersScreen(listOf(folder), true, CloudSyncPolicy(), {}, {}, {}, {}, { _, _ -> },
+                { emptyList() }, { _, _, _ -> }, { _, _ -> },
+                liveDetails = { FolderLiveTransfers(it.folderId, mapOf("odin" to file), peers) },
+                recentDetails = { FolderTransferHistory(it.folderId, peers, { rows }, true) { value -> removed = value } })
+        } }
+        onNodeWithText("50% ·", substring = true, useUnmergedTree = true).assertIsDisplayed()
+        onNodeWithText("Recent transfers", useUnmergedTree = true).assertDoesNotExist()
+        onNodeWithText("Game saves", useUnmergedTree = true).performClick()
+        onNodeWithText("Received from Odin2 Mini", useUnmergedTree = true).assertIsDisplayed()
+        saveScreenshot("folder-transfers")
+        onNodeWithContentDescription("Remove profiles/player-one.sav from this device").performClick()
+        onNodeWithText("Remove", substring = false).performClick()
+        runOnIdle { assertEquals(recent, removed) }
     }
 
     @Test fun removingADeviceIsDiscoverableAndRequiresConfirmation() = runComposeUiTest {

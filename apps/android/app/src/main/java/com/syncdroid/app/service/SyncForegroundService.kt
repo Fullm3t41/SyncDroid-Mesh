@@ -1,5 +1,7 @@
 package com.syncdroid.app.service
 
+import com.syncdroid.shared.sync.LiveFileTransfer
+import com.syncdroid.shared.sync.formatTransferRate
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -21,7 +23,6 @@ import com.syncdroid.app.scheduling.DiscoveryPolicy
 import com.syncdroid.app.scheduling.DiscoveryPolicyStore
 import com.syncdroid.app.sync.SyncStatusStore
 import com.syncdroid.app.sync.VersionVector
-import com.syncdroid.app.sync.formatTransferRate
 import com.syncdroid.app.storage.LowStorageApprovalStore
 import com.syncdroid.app.storage.StorageCapacityGuard
 import com.syncdroid.app.storage.StorageSyncWarning
@@ -60,6 +61,7 @@ class SyncForegroundService : Service() {
     private var pendingReconcileForce = false
     private val activePeers = linkedMapOf<String, String>()
     private val peerTransferRates = linkedMapOf<String, Long>()
+    private val fileTransfers = linkedMapOf<String, LiveFileTransfer>()
     private val peerTransferProgress = linkedMapOf<String, MeshRuntimeEvent.TransferProgress>()
     private var statusTitle = "Starting background sync"
     private var statusDetail = "Checking Wi-Fi and mesh settings"
@@ -155,6 +157,7 @@ class SyncForegroundService : Service() {
             activePeerIds = emptySet(),
             onlinePeerIds = emptySet(),
             peerSyncProgress = emptyMap(),
+            fileTransfers = emptyMap(),
         )
         super.onDestroy()
     }
@@ -235,6 +238,7 @@ class SyncForegroundService : Service() {
             activePeers.clear()
             peerTransferRates.clear()
             peerTransferProgress.clear()
+            fileTransfers.clear()
 
             when {
                 !permissionGranted -> {
@@ -349,7 +353,15 @@ class SyncForegroundService : Service() {
                 activePeers[event.peerId] = event.peerName
                 peerTransferRates.remove(event.peerId)
                 peerTransferProgress.remove(event.peerId)
+                fileTransfers.remove(event.peerId)
                 showActiveSyncStatus()
+            }
+            is MeshRuntimeEvent.FileTransferChanged -> {
+                if (event.peerId in activePeers) {
+                    val file = event.file
+                    if (file == null) fileTransfers.remove(event.peerId) else fileTransfers[event.peerId] = file
+                    showActiveSyncStatus()
+                }
             }
             is MeshRuntimeEvent.TransferProgress -> {
                 activePeers[event.peerId] = event.peerName
@@ -361,6 +373,7 @@ class SyncForegroundService : Service() {
                 activePeers.remove(event.peerId)
                 peerTransferRates.remove(event.peerId)
                 peerTransferProgress.remove(event.peerId)
+                fileTransfers.remove(event.peerId)
                 SyncStatusStore(this).recordSuccessfulSync(event.folderIds)
                 val currentStorageWarning = event.storageWarning
                     ?: SyncServiceController.snapshot.value.storageWarning
@@ -382,12 +395,13 @@ class SyncForegroundService : Service() {
                 activePeers.remove(event.peerId)
                 peerTransferRates.remove(event.peerId)
                 peerTransferProgress.remove(event.peerId)
+                fileTransfers.remove(event.peerId)
                 if (activePeers.isEmpty()) {
                     setStatus("Sync needs attention", "${event.peerName}: ${event.reason}")
                 } else {
                     showActiveSyncStatus()
                 }
-                eventNotifications.showSyncFailed(event.peerId, event.peerName)
+                eventNotifications.showSyncFailed(event.peerId, event.peerName, event.reason)
                 refreshActionItems()
                 runPendingReconcileIfIdle()
             }
@@ -396,6 +410,7 @@ class SyncForegroundService : Service() {
                 // Neither is a failed sync, so clear its progress without raising an alert.
                 peerTransferRates.remove(event.peerId)
                 peerTransferProgress.remove(event.peerId)
+                fileTransfers.remove(event.peerId)
                 if (activePeers.remove(event.peerId) != null) {
                     if (activePeers.isEmpty()) {
                         setStatus("Looking for mesh devices", "Reconnecting to ${event.peerName}")
@@ -418,7 +433,11 @@ class SyncForegroundService : Service() {
             "Syncing with ${activePeers.size} devices"
         }
         val totalRate = peerTransferRates.values.sum()
-        val detail = if (totalRate > 0L) {
+        val detail = if (fileTransfers.isNotEmpty()) {
+            fileTransfers.entries.joinToString("\n") { (id, file) ->
+                "${file.detail(activePeers[id].orEmpty())} · ${file.path}"
+            }
+        } else if (totalRate > 0L) {
             "${formatTransferRate(totalRate)} · Transferring changed files"
         } else {
             "Comparing files and preparing transfers"
@@ -500,6 +519,7 @@ class SyncForegroundService : Service() {
             running = true,
             status = foregroundTitle,
             activePeerIds = activePeers.keys.toSet(),
+            fileTransfers = fileTransfers.toMap(),
             peerSyncProgress = activePeers.keys.associateWith { peerId ->
                 peerTransferProgress[peerId]?.progressFraction()
             },

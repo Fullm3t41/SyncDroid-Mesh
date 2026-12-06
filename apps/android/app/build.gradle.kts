@@ -69,6 +69,7 @@ room {
 }
 
 kotlin {
+    sourceSets.getByName("main").kotlin.srcDir("../../../shared/mesh-ui/src/main/kotlin")
     compilerOptions {
         jvmTarget.set(JvmTarget.JVM_17)
     }

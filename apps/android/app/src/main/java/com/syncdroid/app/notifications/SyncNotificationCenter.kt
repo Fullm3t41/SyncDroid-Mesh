@@ -29,9 +29,9 @@ class SyncNotificationCenter(context: Context) {
     init { createChannels() }
 
     @SuppressLint("MissingPermission")
-    fun showSyncStarted(peerName: String) {
+    fun showSyncStarted(peerId: String, peerName: String) {
         if (!canNotify()) return
-        manager.notify(SYNC_NOTIFICATION_ID, NotificationCompat.Builder(appContext, CHANNEL_SYNC)
+        manager.notify(peerId, SYNC_NOTIFICATION_ID, NotificationCompat.Builder(appContext, CHANNEL_SYNC)
             .setSmallIcon(R.drawable.ic_syncdroid)
             .setContentTitle("Syncing with $peerName")
             .setContentText("Comparing indexes and transferring changed files")
@@ -52,7 +52,7 @@ class SyncNotificationCenter(context: Context) {
                 notificationState.edit().putStringSet(ACTIVE_FAILURE_PEERS_KEY, failures).apply()
             }
         }
-        manager.notify(SYNC_NOTIFICATION_ID, NotificationCompat.Builder(appContext, CHANNEL_SYNC)
+        manager.notify(peerId, SYNC_NOTIFICATION_ID, NotificationCompat.Builder(appContext, CHANNEL_SYNC)
             .setSmallIcon(R.drawable.ic_syncdroid)
             .setContentTitle("Sync complete")
             .setContentText("Files are up to date with $peerName")
@@ -63,7 +63,7 @@ class SyncNotificationCenter(context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    fun showSyncFailed(peerId: String, peerName: String) {
+    fun showSyncFailed(peerId: String, peerName: String, reason: String) {
         if (!canNotify()) return
         val shouldAlert = synchronized(failureStateLock) {
             val failures = notificationState.getStringSet(ACTIVE_FAILURE_PEERS_KEY, emptySet())
@@ -78,12 +78,13 @@ class SyncNotificationCenter(context: Context) {
         val builder = NotificationCompat.Builder(appContext, CHANNEL_ACTIONS)
             .setSmallIcon(R.drawable.ic_syncdroid)
             .setContentTitle("Sync needs attention")
-            .setContentText("Could not finish syncing with $peerName. Tap to review.")
+            .setContentText("$peerName · $reason")
+            .setStyle(NotificationCompat.BigTextStyle().bigText("$peerName · $reason"))
             .setAutoCancel(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openAppIntent())
         if (!shouldAlert) builder.setSilent(true)
-        manager.notify(SYNC_NOTIFICATION_ID, builder.build())
+        manager.notify(peerId, SYNC_NOTIFICATION_ID, builder.build())
     }
 
     @SuppressLint("MissingPermission")

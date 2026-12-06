@@ -22,6 +22,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         SnapshotFileEntity::class,
         ConflictEntity::class,
         ActivityEventEntity::class,
+        FolderTransferEntity::class,
         FileVersionEntity::class,
         RemoteFileVersionEntity::class,
         FolderIndexStateEntity::class,
@@ -30,7 +31,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         SyncExceptionEventEntity::class,
         FolderKeyEntity::class,
     ],
-    version = 9,
+    version = 10,
     exportSchema = true,
 )
 abstract class SyncDroidDatabase : RoomDatabase() {
@@ -56,9 +57,21 @@ abstract class SyncDroidDatabase : RoomDatabase() {
                 MIGRATION_6_7,
                 MIGRATION_7_8,
                 MIGRATION_8_9,
+                MIGRATION_9_10,
             )
                 .build()
                 .also { instance = it }
+        }
+
+        val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("""CREATE TABLE folder_transfers(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, folderId TEXT NOT NULL, path TEXT NOT NULL,
+                    peerId TEXT NOT NULL, direction TEXT NOT NULL, sizeBytes INTEGER NOT NULL,
+                    contentSha256 TEXT NOT NULL, finishedAtMillis INTEGER NOT NULL,
+                    FOREIGN KEY(folderId) REFERENCES sync_folders(folderId) ON UPDATE NO ACTION ON DELETE CASCADE)""")
+                db.execSQL("CREATE INDEX index_folder_transfers_folderId_id ON folder_transfers(folderId, id)")
+            }
         }
 
         val MIGRATION_8_9 = object : Migration(8, 9) {

@@ -1,7 +1,8 @@
 package com.syncdroid.app.ui.components
 
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.animation.animateContentSize
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -54,54 +55,63 @@ fun SaveCard(
     onOpenFolder: () -> Unit = {},
     onOpenFolderSettings: () -> Unit = {},
     onReviewConflicts: () -> Unit = {},
+    liveDetails: @Composable () -> Unit = {},
+    recentDetails: @Composable () -> Unit = {},
 ) {
     Card(
-        modifier = modifier
-            .fillMaxWidth()
-            .animateContentSize()
-            .clickable(onClick = onToggle),
+        onClick = onToggle,
+        modifier = modifier.fillMaxWidth().animateContentSize(),
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
     ) {
         Column(Modifier.padding(18.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    shape = RoundedCornerShape(13.dp),
-                ) {
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val compact = maxWidth < 320.dp || LocalDensity.current.fontScale > 1.2f
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(13.dp),
+                    ) {
+                        Icon(
+                            Icons.Rounded.Folder,
+                            contentDescription = null,
+                            modifier = Modifier.padding(11.dp),
+                        )
+                    }
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(save.game, style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            when (save.status) {
+                                SaveStatus.Configure -> "Available from your mesh · choose a local folder"
+                                SaveStatus.Declined -> "Declined on this device"
+                                else -> save.updatedOn
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (compact) {
+                            Spacer(Modifier.height(4.dp))
+                            StatusPill(save.status)
+                        }
+                    }
+                    if (!compact) StatusPill(save.status)
+                    Spacer(Modifier.width(4.dp))
                     Icon(
-                        Icons.Rounded.Folder,
-                        contentDescription = null,
-                        modifier = Modifier.padding(11.dp),
+                        if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = if (expanded) "Collapse" else "Expand",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                Spacer(Modifier.width(14.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(save.game, style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        when (save.status) {
-                            SaveStatus.Configure -> "Available from your mesh · choose a local folder"
-                            SaveStatus.Declined -> "Declined on this device"
-                            else -> save.updatedOn
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                StatusPill(save.status)
-                Spacer(Modifier.width(4.dp))
-                Icon(
-                    if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                    contentDescription = if (expanded) "Collapse" else "Expand",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
 
+            liveDetails()
             if (expanded) {
+                Spacer(Modifier.height(14.dp))
+                recentDetails()
                 Spacer(Modifier.height(18.dp))
                 DetailRow("Folder", save.path.ifBlank { "Not configured on this device" })
-                DetailRow("Copies", "${save.copies} devices")
                 if (save.status != SaveStatus.Configure && save.status != SaveStatus.Declined) {
                     DetailRow("Last synced", save.updatedOn)
                 }
@@ -269,9 +279,9 @@ private fun DetailRow(label: String, value: String) {
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 4.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(value, style = MaterialTheme.typography.bodyMedium)
+        Text(value, modifier = Modifier.weight(1f), textAlign = androidx.compose.ui.text.style.TextAlign.End, style = MaterialTheme.typography.bodyMedium)
     }
 }

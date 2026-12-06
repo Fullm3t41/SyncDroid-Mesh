@@ -1,5 +1,25 @@
 package com.syncdroid.app.ui
 
+import com.syncdroid.app.cloud.CloudSyncPolicy
+import com.syncdroid.app.model.SaveStatus
+import com.syncdroid.app.model.SaveFolder
+import kotlinx.coroutines.flow.flowOf
+import com.syncdroid.shared.ui.FolderTransferHistory
+import com.syncdroid.shared.ui.FolderLiveTransfers
+import com.syncdroid.shared.sync.TransferDirection
+import com.syncdroid.shared.sync.RecentFileTransfer
+import com.syncdroid.shared.sync.FolderTransferEntry
+import com.syncdroid.shared.sync.LiveFileTransfer
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
+import com.syncdroid.app.model.PeerDevice
+import com.syncdroid.app.ui.components.LocalMesh
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
@@ -85,6 +105,57 @@ class UiWorkflowTest {
         compose.runOnIdle { assertEquals(0, exits) }
         compose.runOnIdle { compose.activity.onBackPressedDispatcher.onBackPressed() }
         compose.runOnIdle { assertEquals(1, exits) }
+    }
+
+    @Test fun meshLabelsKeepTheirSpaceAtLargeFontSizes() {
+        val names = listOf("Family gaming handheld", "Fold 5", "Living room tablet", "Retroid Pocket 2S")
+        val peers = names.mapIndexed { index, name ->
+            PeerDevice(index.toString(), name, "", index == 0, name.take(2), syncing = index == 0, syncProgress = 0.42f)
+        }
+        compose.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 1.5f)) {
+                SyncDroidTheme { LocalMesh("Odin2 Mini", peers, modifier = Modifier.width(340.dp).verticalScroll(rememberScrollState())) }
+            }
+        }
+        val labels = (names + "Odin2 Mini" + "Syncing 42%").map {
+            compose.onNodeWithText(it, useUnmergedTree = true).getUnclippedBoundsInRoot()
+        }
+        labels.forEachIndexed { i, a ->
+            for (b in labels.take(i)) {
+                org.junit.Assert.assertTrue("Overlapping labels: $a and $b",
+                    a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top)
+            }
+        }
+        saveScreenshot("mesh-large-text")
+    }
+
+    @Test fun folderArrowShowsPeerAndConfirmsLocalRemoval() {
+        val peers = mapOf("odin" to "Odin2 Mini")
+        val file = LiveFileTransfer("saves/slot-01.sav", TransferDirection.Receiving, 2_097_152, "saves", 16_777_216, 8_388_608)
+        val recent = RecentFileTransfer("saves", "profiles/player-one.sav", "odin", TransferDirection.Receiving, 4096, "hash")
+        val rows = flowOf(listOf(FolderTransferEntry(recent, true)))
+        var removed: RecentFileTransfer? = null
+        val folder = SaveFolder("Game saves", "/storage/saves", 0, "Today at 10:15", 2, SaveStatus.Syncing, meshFolderId = "saves")
+        compose.setContent {
+            SyncDroidTheme { Surface {
+                FoldersScreen(listOf(folder), setOf("saves"),
+                    liveDetails = { FolderLiveTransfers(it.meshFolderId, mapOf("odin" to file), peers) },
+                    recentDetails = { FolderTransferHistory(it.meshFolderId, peers, { rows }, true) { value -> removed = value } },
+                    onAddFolder = {}, cloudPolicy = CloudSyncPolicy(), onCloudFolderChanged = { _, _ -> },
+                    onOpenFolder = {}, onOpenFolderSettings = {}, onReviewConflicts = {})
+            } }
+        }
+        compose.onNodeWithText("50% ·", substring = true, useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithText("Recent transfers", useUnmergedTree = true).assertDoesNotExist()
+        compose.onNodeWithContentDescription("Expand", useUnmergedTree = true).performClick()
+        compose.onNodeWithText("Received from Odin2 Mini", useUnmergedTree = true).assertIsDisplayed()
+        saveScreenshot("folder-transfers")
+        compose.onNodeWithContentDescription("Remove profiles/player-one.sav from this device").performClick()
+        compose.onNodeWithText("Cancel").performClick()
+        compose.runOnIdle { assertEquals(null, removed) }
+        compose.onNodeWithContentDescription("Remove profiles/player-one.sav from this device").performClick()
+        compose.onNodeWithText("Remove", substring = false).performClick()
+        compose.runOnIdle { assertEquals(recent, removed) }
     }
 
     private fun codeInput(): EditText = requireNotNull(findEditText(compose.activity.window.decorView))

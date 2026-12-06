@@ -1,5 +1,10 @@
 package com.synctosh.app.mesh
 
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import com.syncdroid.shared.sync.TransferDirection
+import com.syncdroid.shared.sync.RecentFileTransfer
+import com.syncdroid.shared.sync.RECENT_TRANSFERS_PER_FOLDER
 import com.syncdroid.shared.protocol.acceptsRemovedSignerItem
 import com.syncdroid.shared.protocol.acceptsRemovedSignerMembership
 import com.syncdroid.shared.protocol.causallyLatest
@@ -170,6 +175,8 @@ private data class StoredFolder(
 }
 
 class MeshStore(databasePath: Path = defaultDatabasePath()) : AutoCloseable {
+    private val recentRevision = MutableStateFlow(0L)
+    val transferHistoryRevision = recentRevision.asStateFlow()
     private val connection: Connection
     val storageDirectory: Path = requireNotNull(databasePath.toAbsolutePath().parent)
 
@@ -347,7 +354,7 @@ class MeshStore(databasePath: Path = defaultDatabasePath()) : AutoCloseable {
         SyncExceptionEvent.create(
             folder.groupId, folderId, normalized, active, signer, version, nowMillis,
         ).also { applySyncExceptionLocked(it) }
-    }
+    }.also { recentRevision.value++ }
 
     @Synchronized
     fun applyChat(message: MeshChatMessage): Boolean = transaction { applyChatLocked(message) }
@@ -998,6 +1005,43 @@ class MeshStore(databasePath: Path = defaultDatabasePath()) : AutoCloseable {
     }
 
     @Synchronized
+    fun recordTransfer(entry: RecentFileTransfer) {
+        transaction {
+            connection.prepareStatement("""INSERT INTO folder_transfers(folder_id, path, peer_id, direction,
+                    size_bytes, content_sha256, finished_at) VALUES(?,?,?,?,?,?,?)""").use {
+                it.setString(1, entry.folderId)
+                it.setString(2, entry.path)
+                it.setString(3, entry.peerId)
+                it.setString(4, entry.direction.name)
+                it.setLong(5, entry.sizeBytes)
+                it.setString(6, entry.contentSha256)
+                it.setLong(7, entry.finishedAtMillis)
+                it.executeUpdate()
+            }
+            connection.prepareStatement("""DELETE FROM folder_transfers WHERE folder_id=? AND id NOT IN
+                    (SELECT id FROM folder_transfers WHERE folder_id=? ORDER BY id DESC LIMIT ?)""").use {
+                it.setString(1, entry.folderId)
+                it.setString(2, entry.folderId)
+                it.setInt(3, RECENT_TRANSFERS_PER_FOLDER)
+                it.executeUpdate()
+            }
+        }
+        recentRevision.value++
+    }
+
+    @Synchronized
+    fun recentTransfers(folderId: String): List<RecentFileTransfer> = connection.prepareStatement(
+        """SELECT path, peer_id, direction, size_bytes, content_sha256, finished_at
+           FROM folder_transfers WHERE folder_id=? ORDER BY id DESC""",
+    ).use { statement ->
+        statement.setString(1, folderId)
+        statement.executeQuery().use { rows -> buildList {
+            while (rows.next()) add(RecentFileTransfer(folderId, rows.getString(1), rows.getString(2),
+                TransferDirection.valueOf(rows.getString(3)), rows.getLong(4), rows.getString(5), rows.getLong(6)))
+        } }
+    }
+
+    @Synchronized
     fun fileHistory(limit: Int = 500): List<FileHistoryEvent> = connection.prepareStatement(
         """SELECT event_id, action, folder_id, relative_path, source_device_id, size_bytes,
                   modified_at_millis, content_sha256, created_at_millis, recovery_path,
@@ -1643,6 +1687,11 @@ class MeshStore(databasePath: Path = defaultDatabasePath()) : AutoCloseable {
                     conflict_id TEXT PRIMARY KEY, action TEXT NOT NULL,
                     target_relative_path TEXT NOT NULL, created_at_millis INTEGER NOT NULL)""",
             )
+            statement.executeUpdate("""CREATE TABLE IF NOT EXISTS folder_transfers(
+                id INTEGER PRIMARY KEY, folder_id TEXT NOT NULL, path TEXT NOT NULL, peer_id TEXT NOT NULL,
+                direction TEXT NOT NULL, size_bytes INTEGER NOT NULL, content_sha256 TEXT NOT NULL,
+                finished_at INTEGER NOT NULL)""")
+            statement.executeUpdate("CREATE INDEX IF NOT EXISTS folder_transfers_by_folder ON folder_transfers(folder_id, id)")
             statement.executeUpdate(
                 """CREATE TABLE IF NOT EXISTS file_history(
                     event_id TEXT PRIMARY KEY, action TEXT NOT NULL, folder_id TEXT NOT NULL,

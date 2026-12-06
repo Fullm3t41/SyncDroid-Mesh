@@ -1,5 +1,8 @@
 package com.syncdroid.app.data
 
+import com.syncdroid.shared.sync.RecentFileTransfer
+import androidx.room.PrimaryKey
+import androidx.room.Embedded
 import androidx.room.Entity
 import androidx.room.ColumnInfo
 import androidx.room.ForeignKey
@@ -470,3 +473,13 @@ data class ActivityEventEntity(
     @ColumnInfo(defaultValue = "NULL")
     val recoveredAtMillis: Long? = null,
 )
+
+@Entity(tableName = "folder_transfers", indices = [Index("folderId", "id")],
+    foreignKeys = [ForeignKey(entity = SyncFolderEntity::class, parentColumns = ["folderId"],
+        childColumns = ["folderId"], onDelete = ForeignKey.CASCADE)])
+data class FolderTransferEntity(
+    @Embedded val transfer: RecentFileTransfer,
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+)
+
+data class FolderTransferWithVersion(@Embedded val transfer: RecentFileTransfer, val isCurrent: Boolean)

@@ -1,5 +1,6 @@
 package com.syncdroid.app.service
 
+import com.syncdroid.shared.sync.LiveFileTransfer
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.ContextCompat
@@ -16,6 +17,7 @@ data class SyncServiceSnapshot(
     val activePeerIds: Set<String> = emptySet(),
     val onlinePeerIds: Set<String> = emptySet(),
     val peerSyncProgress: Map<String, Float?> = emptyMap(),
+    val fileTransfers: Map<String, LiveFileTransfer> = emptyMap(),
     val syncRevision: Int = 0,
     val policyRevision: Int = 0,
     val storageWarning: StorageSyncWarning? = null,
@@ -100,6 +102,7 @@ object SyncServiceController {
         activePeerIds: Set<String>? = null,
         onlinePeerIds: Set<String>? = null,
         peerSyncProgress: Map<String, Float?>? = null,
+        fileTransfers: Map<String, LiveFileTransfer>? = null,
         syncCompleted: Boolean = false,
         policyChanged: Boolean = false,
         storageWarning: StorageSyncWarning? = null,
@@ -112,6 +115,7 @@ object SyncServiceController {
                 activePeerIds = activePeerIds ?: current.activePeerIds,
                 onlinePeerIds = onlinePeerIds ?: current.onlinePeerIds,
                 peerSyncProgress = peerSyncProgress ?: current.peerSyncProgress,
+                fileTransfers = fileTransfers ?: current.fileTransfers,
                 syncRevision = current.syncRevision + if (syncCompleted) 1 else 0,
                 policyRevision = current.policyRevision + if (policyChanged) 1 else 0,
                 storageWarning = if (clearStorageWarning) null else storageWarning ?: current.storageWarning,

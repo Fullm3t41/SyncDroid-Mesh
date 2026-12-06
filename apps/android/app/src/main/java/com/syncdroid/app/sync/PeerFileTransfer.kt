@@ -1,5 +1,6 @@
 package com.syncdroid.app.sync
 
+import com.syncdroid.app.data.FileVersionEntity
 import com.syncdroid.app.data.SyncDao
 import com.syncdroid.app.mesh.AuthenticatedPeerConnection
 import com.syncdroid.shared.protocol.FileTransferMessage
@@ -21,6 +22,7 @@ class PeerFileServer(
     private val syncDao: SyncDao,
     private val rootDirectory: File,
     private val onBytesTransferred: (Long) -> Unit = {},
+    private val onFile: (FileVersionEntity) -> Unit = {},
 ) {
     private val root = rootDirectory.canonicalFile
 
@@ -83,6 +85,7 @@ class PeerFileServer(
         if (version.fileId != fileId || version.deleted || !version.contentSha256.equals(hash, true)) return null
         val source = File(root, normalized).canonicalFile
         if (!source.toPath().startsWith(root.toPath()) || !source.isFile) return null
+        onFile(version)
         return source
     }
 

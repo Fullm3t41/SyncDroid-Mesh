@@ -1,5 +1,11 @@
 package com.syncdroid.app.mesh
 
+import com.syncdroid.app.sync.FolderExceptionRepository
+import com.syncdroid.app.data.FolderTransferEntity
+import com.syncdroid.shared.sync.RecentFileTransfer
+import com.syncdroid.shared.sync.FileTransferMonitor
+import com.syncdroid.shared.sync.LiveFileTransfer
+import com.syncdroid.shared.sync.TransferDirection
 import android.content.Context
 import android.net.Uri
 import com.syncdroid.app.data.FileVersionEntity
@@ -60,10 +66,19 @@ class MeshSyncSession(
     private val onBytesTransferred: (Long) -> Unit = {},
     private val onIncomingTransferPlanned: (Long) -> Unit = {},
     private val onIncomingBytesTransferred: (Long) -> Unit = {},
+    onFileTransfer: (LiveFileTransfer?) -> Unit = {},
 ) {
+    private val fileTransfer = FileTransferMonitor(onChange = onFileTransfer)
+
+    private fun recordPayload(bytes: Long) {
+        fileTransfer.record(bytes)
+        onBytesTransferred(bytes)
+    }
+
     private val appContext = context.applicationContext
     private val syncDao = database.syncDao()
     private val replication = MeshReplicationRepository(database, identity)
+    private val folderExceptions = FolderExceptionRepository(database, identity)
     private val snapshots = SnapshotRepository(database, identity)
     private val remoteIndexes = RemoteIndexRepository(database, identity.deviceId)
     private val blockManifests = BlockManifestRepository(syncDao)
@@ -89,8 +104,11 @@ class MeshSyncSession(
         }
     }
 
-    suspend fun runFiles(connection: AuthenticatedPeerConnection): MeshSyncResult = com.syncdroid.app.cloud.CloudTransferGate.mesh {
-        runFilesAdmitted(connection)
+    suspend fun runFiles(connection: AuthenticatedPeerConnection): MeshSyncResult = com.syncdroid.app.cloud.CloudTransferGate.tryMesh {
+        fileTransfer.duringSession { runFilesAdmitted(connection) }
+    } ?: run {
+        connection.declineBusySession()
+        throw PeerSessionBusyException()
     }
 
     private suspend fun runFilesAdmitted(connection: AuthenticatedPeerConnection): MeshSyncResult {
@@ -145,12 +163,10 @@ class MeshSyncSession(
         val downloadResult = if (identity.deviceId < remoteDeviceId) {
             val result = downloadPhase(connection, remoteDeviceId, prepared, missingAttachments)
             connection.send(MeshSessionCodec.encode(MeshSessionMessage.PhaseDone))
-            serveRequests(connection, remoteRequestCount)
-            connection.receiveSession<MeshSessionMessage.PhaseDone>()
+            serveRequests(connection, remoteRequestCount, remoteDeviceId)
             result
         } else {
-            serveRequests(connection, remoteRequestCount)
-            connection.receiveSession<MeshSessionMessage.PhaseDone>()
+            serveRequests(connection, remoteRequestCount, remoteDeviceId)
             val result = downloadPhase(connection, remoteDeviceId, prepared, missingAttachments)
             connection.send(MeshSessionCodec.encode(MeshSessionMessage.PhaseDone))
             result
@@ -353,13 +369,15 @@ class MeshSyncSession(
             // A capped query ends the range at its last record; the peer asks for the rest next session.
             val lastSequence = if (!full && versions.size >= MAX_INDEX_FILES) versions.last().localSequence else local.maxSequence
             val binding = syncDao.getBinding(folder.folderId, identity.deviceId)
+            val excluded = folderExceptions.locallyActivePaths(folder.folderId)
+            val records = versions.filter { it.deleted || it.relativePath !in excluded }.map { it.toIndexedRecord(binding) }
             FolderIndexUpdate(
                 folder.folderId,
                 local.indexEpoch,
                 previous,
-                lastSequence,
+                records.lastOrNull()?.sequence ?: lastSequence,
                 full,
-                versions.map { it.toIndexedRecord(binding) },
+                records,
             )
         }
     }
@@ -462,7 +480,7 @@ class MeshSyncSession(
         attachmentDownloads: List<MeshChatMessage>,
     ): DownloadPhaseResult {
         val onIncomingBytes: (Long) -> Unit = { bytes ->
-            onBytesTransferred(bytes)
+            recordPayload(bytes)
             onIncomingBytesTransferred(bytes)
         }
         val acknowledgementBlocked = mutableSetOf<String>()
@@ -498,6 +516,10 @@ class MeshSyncSession(
                         storageBlockedFolders += folderId
                         storageWarnings += storageWarning
                         continue
+                    }
+                    if (!plan.remote.deleted && prepared.requestCount > 0) {
+                        fileTransfer.start(folderId, plan.relativePath, TransferDirection.Receiving,
+                            plan.remote.sizeBytes, plan.remote.sizeBytes - prepared.expectedBytes)
                     }
                     val localBefore = syncDao.fileVersion(folderId, plan.relativePath)
                     if (plan.remote.deleted) {
@@ -535,9 +557,15 @@ class MeshSyncSession(
                             applier,
                         )
                     }
+                    fileTransfer.clear()
                     remoteIndexes.markRemoteApplied(remoteDeviceId, plan.remote, folderId !in acknowledgementBlocked)
                     appliedChangeCount++
                     if (!plan.remote.deleted) {
+                        if (prepared.requestCount > 0) {
+                            database.activityDao().recordTransfer(FolderTransferEntity(RecentFileTransfer(folderId,
+                                plan.relativePath, remoteDeviceId, TransferDirection.Receiving, plan.remote.sizeBytes,
+                                plan.remote.contentSha256)))
+                        }
                         fileHistory.recordRemoteApplied(
                             remote = plan.remote,
                             wasNew = localBefore == null || localBefore.deleted,
@@ -547,17 +575,35 @@ class MeshSyncSession(
             }
         }
         attachmentDownloads.forEach { message ->
+            message.attachment?.let { fileTransfer.start(message.messageId, it.fileName, TransferDirection.Receiving, it.sizeBytes, folderId = null) }
             runCatching { chatAttachments.receive(connection, message, onIncomingBytes) }
                 .onFailure { if (it is CancellationException) throw it }
+            fileTransfer.clear()
         }
         return DownloadPhaseResult(storageBlockedFolders, storageWarnings, appliedChangeCount)
     }
 
-    private suspend fun serveRequests(connection: AuthenticatedPeerConnection, requestCount: Int) {
+    private suspend fun serveRequests(connection: AuthenticatedPeerConnection, requestCount: Int, remoteDeviceId: String) {
+        var previous: FileVersionEntity? = null
+        suspend fun acknowledgePrevious() {
+            previous?.let { file ->
+                database.activityDao().recordTransfer(FolderTransferEntity(RecentFileTransfer(file.folderId,
+                    file.relativePath, remoteDeviceId, TransferDirection.Sending, file.sizeBytes, file.contentSha256)))
+            }
+            previous = null
+        }
         repeat(requestCount) {
             val request = FileTransferWireCodec.decode(connection.receive())
+            // A new request follows successful application of the previous file. Blocks of one file share a receipt.
+            if (request !is FileTransferMessage.BlockRequest || previous?.let {
+                    it.folderId == request.folderId && it.relativePath == request.relativePath &&
+                        it.contentSha256 == request.contentSha256
+                } != true) acknowledgePrevious()
             if (request is FileTransferMessage.AttachmentRequest) {
-                chatAttachments.serve(connection, groupId, request, onBytesTransferred)
+                chatAttachments.serve(connection, groupId, request, ::recordPayload, onStart = { name ->
+                    fileTransfer.start(request.messageId, name, TransferDirection.Sending, folderId = null)
+                })
+                fileTransfer.clear()
                 return@repeat
             }
             val folderId = when (request) {
@@ -571,12 +617,19 @@ class MeshSyncSession(
                 connection.send(FileTransferWireCodec.encode(FileTransferMessage.Error("Folder is not available on this device")))
             } else {
                 try {
-                    PeerFileServer(syncDao, root, onBytesTransferred).serve(connection, request)
+                    PeerFileServer(syncDao, root, ::recordPayload, onFile = { version ->
+                        fileTransfer.startSending(request, version.sizeBytes)
+                        previous = version
+                    }).serve(connection, request)
+                    if (request is FileTransferMessage.WholeFileRequest) fileTransfer.clear()
                 } finally {
                     if (binding?.directDirectoryOrNull() == null) root.deleteRecursively()
                 }
             }
         }
+        fileTransfer.clear()
+        connection.receiveSession<MeshSessionMessage.PhaseDone>()
+        acknowledgePrevious()
     }
 
     private fun blockReceiver(applier: SyncFileApplier): ResumableBlockReceiver = ResumableBlockReceiver(
@@ -709,3 +762,10 @@ private fun LocalFolderBindingEntity.configuredLocationOrNull(): String? {
 private fun JSONArray.strings(): List<String> = List(length()) { getString(it) }
 
 internal const val SESSION_BUSY_REASON = MESH_SESSION_BUSY_REASON
+
+internal suspend fun AuthenticatedPeerConnection.declineBusySession() {
+    runCatching { send(MeshSessionCodec.encode(MeshSessionMessage.Error(SESSION_BUSY_REASON))) }
+    drainUntilClosed(BUSY_DRAIN_TIMEOUT_MILLIS)
+}
+
+private const val BUSY_DRAIN_TIMEOUT_MILLIS = 2_000L

@@ -10,6 +10,7 @@ group = "com.synctosh"
 version = "1.2.16"
 
 kotlin {
+    sourceSets.getByName("main").kotlin.srcDir("../../shared/mesh-ui/src/main/kotlin")
     jvmToolchain(17)
 }
 
