@@ -7,7 +7,7 @@ plugins {
 }
 
 group = "com.synctosh"
-version = "1.2.16"
+version = "1.2.17"
 
 kotlin {
     sourceSets.getByName("main").kotlin.srcDir("../../shared/mesh-ui/src/main/kotlin")
@@ -41,7 +41,7 @@ compose.desktop {
             targetFormats(TargetFormat.Dmg)
             packageName = "SyncTosh"
             // jpackage requires the first bundle-version component to be non-zero.
-            packageVersion = "1.2.16"
+            packageVersion = "1.2.17"
             description = "Apple Silicon local-first peer-to-peer folder synchronization for SyncDroid-Mesh"
             vendor = "Fullm3t41"
 
