@@ -24,15 +24,20 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
-internal enum class WorkerCommand { PING, SHOW, UI_STARTED, UI_CLOSED, QUIT }
+internal enum class WorkerCommand { PING, SHOW, UI_STARTED, UI_CLOSED, UI_TRANSFERS, QUIT }
 
 internal data class WorkerEndpoint(val port: Int, val token: String) {
-    fun send(command: WorkerCommand): Boolean = runCatching {
+    fun send(command: WorkerCommand, transferLines: List<String> = emptyList()): Boolean = runCatching {
         Socket().use { socket ->
             socket.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), port), CONNECT_TIMEOUT_MILLIS)
             socket.soTimeout = CONNECT_TIMEOUT_MILLIS
             val writer = socket.getOutputStream().bufferedWriter()
-            writer.append(token).append(' ').append(command.name).append('\n')
+            writer.append(token).append(' ').append(command.name)
+            if (command == WorkerCommand.UI_TRANSFERS && transferLines.isNotEmpty()) {
+                val text = transferLines.joinToString("\n").toByteArray(Charsets.UTF_8)
+                writer.append(' ').append(Base64.getEncoder().encodeToString(text))
+            }
+            writer.append('\n')
             writer.flush()
             check(socket.getInputStream().bufferedReader().readLine() == "OK")
         }
@@ -131,6 +136,7 @@ internal class WorkerInstanceLock private constructor(
 
 internal class WorkerControlServer(
     private val readTimeoutMillis: Int = 1_500,
+    private val onUiTransfers: (List<String>) -> Unit = {},
     private val onCommand: (WorkerCommand) -> Unit,
 ) : Closeable {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -146,14 +152,21 @@ internal class WorkerControlServer(
     private fun handle(socket: Socket) {
         socket.use {
             it.soTimeout = readTimeoutMillis
-            val parts = it.getInputStream().bufferedReader().readLine()?.split(' ', limit = 2) ?: return
-            if (parts.size != 2 || parts[0] != endpoint.token) return
+            val parts = it.getInputStream().bufferedReader().readLine()?.split(' ', limit = 3) ?: return
+            if (parts.size < 2 || parts[0] != endpoint.token) return
             val command = runCatching { WorkerCommand.valueOf(parts[1]) }.getOrNull() ?: return
+            if (command == WorkerCommand.UI_TRANSFERS) {
+                val lines = parts.getOrNull(2)?.let { encoded ->
+                    val bytes = Base64.getDecoder().decode(encoded)
+                    String(bytes, Charsets.UTF_8).lines()
+                }.orEmpty()
+                onUiTransfers(lines)
+            } else if (parts.size != 2) return
             it.getOutputStream().bufferedWriter().apply {
                 append("OK\n")
                 flush()
             }
-            onCommand(command)
+            if (command != WorkerCommand.UI_TRANSFERS) onCommand(command)
         }
     }
 

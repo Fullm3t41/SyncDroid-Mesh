@@ -54,6 +54,8 @@ internal class SyncToshWorker(private val arguments: Array<String>) : Closeable 
     private var runtime: MeshRuntime? = null
     private var runtimeStateJob: Job? = null
     private var latestState = MeshRuntimeState(status = "Starting background service…")
+    @Volatile private var transferLines = emptyList<String>()
+    private val transferMenuItems = mutableListOf<MenuItem>()
     private var trayIcon: TrayIcon? = null
     @Volatile private var uiProcess: Process? = null
     private var instanceLock: WorkerInstanceLock? = null
@@ -79,7 +81,9 @@ internal class SyncToshWorker(private val arguments: Array<String>) : Closeable 
         }
         racedWorker?.deleteIfCurrent()
 
-        val server = WorkerControlServer(onCommand = ::handleCommand)
+        val server = WorkerControlServer(onUiTransfers = { lines ->
+            synchronized(this) { if (uiProcess?.isAlive == true) showTransfers(lines) }
+        }, onCommand = ::handleCommand)
         controlServer = server
         server.endpoint.save()
         installTray()
@@ -96,7 +100,7 @@ internal class SyncToshWorker(private val arguments: Array<String>) : Closeable 
     @Synchronized
     private fun handleCommand(command: WorkerCommand) {
         when (command) {
-            WorkerCommand.PING, WorkerCommand.UI_STARTED -> Unit
+            WorkerCommand.PING, WorkerCommand.UI_STARTED, WorkerCommand.UI_TRANSFERS -> Unit
             WorkerCommand.SHOW -> showUi()
             WorkerCommand.UI_CLOSED -> onUiClosed()
             WorkerCommand.QUIT -> close()
@@ -126,6 +130,7 @@ internal class SyncToshWorker(private val arguments: Array<String>) : Closeable 
                     .onFailure { oldRuntime?.close() }
                 if (stopped.get()) return@launch
                 val endpoint = checkNotNull(controlServer?.endpoint) { "Background worker is unavailable" }
+                showTransfers(emptyList())
                 val process = launchUiProcess(endpoint)
                 synchronized(this@SyncToshWorker) { uiProcess = process }
                 latestState = latestState.copy(status = "SyncTosh is open")
@@ -148,6 +153,7 @@ internal class SyncToshWorker(private val arguments: Array<String>) : Closeable 
 
     @Synchronized
     private fun onUiClosed() {
+        showTransfers(emptyList())
         uiProcess = null
         uiTransition.set(false)
         if (stopped.get()) return
@@ -166,9 +172,10 @@ internal class SyncToshWorker(private val arguments: Array<String>) : Closeable 
         )
         runtime = next
         runtimeStateJob = scope.launch {
+            launch { next.menuTransferLines().collect { showTransfers(it) } }
             next.state.collectLatest { state ->
                 latestState = state
-                updateTray()
+                if (transferLines.isEmpty()) updateTray()
             }
         }
     }
@@ -197,10 +204,27 @@ internal class SyncToshWorker(private val arguments: Array<String>) : Closeable 
         }
     }
 
+    private fun showTransfers(lines: List<String>) {
+        if (transferLines == lines) return
+        transferLines = lines
+        EventQueue.invokeLater {
+            val current = transferLines
+            trayIcon?.apply {
+                toolTip = trayTooltip()
+                if (transferMenuItems.size == current.size) {
+                    transferMenuItems.zip(current).forEach { (item, text) -> item.label = text }
+                } else popupMenu = trayMenu()
+            }
+        }
+    }
+
+    private fun trayTooltip() = transferLines.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+        ?: "SyncTosh · ${latestState.status}"
+
     private fun updateTray() {
         EventQueue.invokeLater {
             trayIcon?.apply {
-                toolTip = "SyncTosh · ${latestState.status}"
+                toolTip = trayTooltip()
                 popupMenu = trayMenu()
             }
         }
@@ -209,6 +233,18 @@ internal class SyncToshWorker(private val arguments: Array<String>) : Closeable 
     private fun trayMenu(): PopupMenu = PopupMenu().apply {
         add(MenuItem("Open SyncTosh").apply { addActionListener { showUi() } })
         addSeparator()
+        transferMenuItems.clear()
+        val active = transferLines
+        if (active.isNotEmpty()) {
+            for (line in active) {
+                val item = MenuItem(line).apply { isEnabled = false }
+                transferMenuItems.add(item)
+                add(item)
+            }
+            addSeparator()
+            add(MenuItem("Quit").apply { addActionListener { close() } })
+            return@apply
+        }
         add(MenuItem("Status: ${latestState.status}").apply { isEnabled = false })
         addSeparator()
         val peers = latestState.peers

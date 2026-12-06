@@ -16,14 +16,30 @@ data class LiveFileTransfer(
     val totalBytes: Long? = null,
     val completedBytes: Long = 0,
 ) {
-    fun detail(peerName: String): String {
-        val peer = when (direction) {
-            TransferDirection.Sending -> "Sending to $peerName"
-            TransferDirection.Receiving -> "Receiving from $peerName"
-        }
-        return "$peer · ${bytesPerSecond?.let(::formatTransferRate) ?: "Measuring speed…"}"
+    val fraction: Float?
+        get() = totalBytes?.let { if (it == 0L) 1f else (completedBytes.toDouble() / it).toFloat().coerceIn(0f, 1f) }
+
+    private fun directionLabel(peerName: String) = when (direction) {
+        TransferDirection.Sending -> "Sending to $peerName"
+        TransferDirection.Receiving -> "Receiving from $peerName"
+    }
+
+    fun detail(peerName: String) = "${directionLabel(peerName)} · ${bytesPerSecond?.let(::formatTransferRate) ?: "Measuring speed…"}"
+
+    fun notice(peerName: String, folderName: String?): TransferNotice {
+        val folder = folderName ?: if (folderId == null) "Chat attachments" else "Shared folder"
+        val stats = listOfNotNull(bytesPerSecond?.let(::formatTransferRate),
+            fraction?.let { "${(it * 100).toInt()}% ${if (direction == TransferDirection.Sending) "sent this session" else "received"}" })
+        return TransferNotice(directionLabel(peerName.singleLine()), "${folder.singleLine()} / ${path.singleLine()}",
+            stats.joinToString(" · ").ifEmpty { "Measuring speed…" })
     }
 }
+
+data class TransferNotice(val title: String, val location: String, val progress: String) {
+    fun lines() = listOf(title, location, progress)
+}
+
+private fun String.singleLine() = replace('\r', ' ').replace('\n', ' ')
 
 /** One monitor per peer session. Consecutive requests for blocks of one file share a sample. */
 class FileTransferMonitor(

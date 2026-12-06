@@ -27,6 +27,17 @@ class WorkerControlTest {
     }
 
     @Test
+    fun transferLinesReachTheTrayAndClearWhenIdle() {
+        val updates = java.util.concurrent.LinkedBlockingQueue<List<String>>()
+        WorkerControlServer(onUiTransfers = { updates.add(it) }) {}.use { server ->
+            for (lines in listOf(listOf("Sending to Odin", "Saves / Poké / slot.sav", "2.0 MB/s"), emptyList())) {
+                assertTrue(server.endpoint.send(WorkerCommand.UI_TRANSFERS, lines))
+                assertEquals(lines, updates.poll(2, TimeUnit.SECONDS))
+            }
+        }
+    }
+
+    @Test
     fun stalledClientDoesNotStopTheAcceptLoop() {
         WorkerControlServer(readTimeoutMillis = 100) {}.use { server ->
             Socket(InetAddress.getLoopbackAddress(), server.endpoint.port).use {

@@ -61,6 +61,7 @@ class SyncForegroundService : Service() {
     private var pendingReconcileForce = false
     private val activePeers = linkedMapOf<String, String>()
     private val peerTransferRates = linkedMapOf<String, Long>()
+    private var folderNames = emptyMap<String, String>()
     private val fileTransfers = linkedMapOf<String, LiveFileTransfer>()
     private val peerTransferProgress = linkedMapOf<String, MeshRuntimeEvent.TransferProgress>()
     private var statusTitle = "Starting background sync"
@@ -87,6 +88,12 @@ class SyncForegroundService : Service() {
         )
         SyncServiceController.report(running = true, status = statusTitle)
 
+        serviceScope.launch {
+            database.syncDao().observeFolders().collect { folders ->
+                folderNames = folders.associate { it.folderId to it.displayName }
+                if (fileTransfers.isNotEmpty()) publishNotification()
+            }
+        }
         serviceScope.launch {
             SyncServiceController.appInForeground.collect {
                 publishNotification()
@@ -433,11 +440,7 @@ class SyncForegroundService : Service() {
             "Syncing with ${activePeers.size} devices"
         }
         val totalRate = peerTransferRates.values.sum()
-        val detail = if (fileTransfers.isNotEmpty()) {
-            fileTransfers.entries.joinToString("\n") { (id, file) ->
-                "${file.detail(activePeers[id].orEmpty())} · ${file.path}"
-            }
-        } else if (totalRate > 0L) {
+        val detail = if (totalRate > 0L) {
             "${formatTransferRate(totalRate)} · Transferring changed files"
         } else {
             "Comparing files and preparing transfers"
@@ -497,14 +500,24 @@ class SyncForegroundService : Service() {
 
     private fun publishNotification() {
         val policy = DiscoveryPolicyStore(this).load()
-        val foregroundDetail = if (
-            SyncServiceController.appInForeground.value && runtime != null && activePeers.isEmpty() &&
+        val notices = fileTransfers.map { (id, file) ->
+            file.notice(activePeers[id] ?: id.take(8), file.folderId?.let(folderNames::get))
+        }
+        val idleInApp = SyncServiceController.appInForeground.value && runtime != null && activePeers.isEmpty() &&
             SyncServiceController.snapshot.value.storageWarning == null
-        ) "Discovery stays active while SyncDroid-Mesh is open" else statusDetail
-        val foregroundTitle = if (
-            SyncServiceController.appInForeground.value && runtime != null && activePeers.isEmpty() &&
-            SyncServiceController.snapshot.value.storageWarning == null
-        ) "Looking for mesh devices" else statusTitle
+        val single = notices.singleOrNull()
+        val foregroundTitle = when {
+            single != null -> single.title
+            notices.isNotEmpty() -> "${notices.size} active transfers"
+            idleInApp -> "Looking for mesh devices"
+            else -> statusTitle
+        }
+        val foregroundDetail = when {
+            single != null -> "${single.location}\n${single.progress}"
+            notices.isNotEmpty() -> notices.joinToString("\n\n") { it.lines().joinToString("\n") }
+            idleInApp -> "Discovery stays active while SyncDroid-Mesh is open"
+            else -> statusDetail
+        }
         getSystemService(android.app.NotificationManager::class.java).notify(
             SyncServiceNotification.NOTIFICATION_ID,
             notification.build(
@@ -512,7 +525,8 @@ class SyncForegroundService : Service() {
                 foregroundDetail,
                 policy,
                 syncing = activePeers.isNotEmpty(),
-                progress = aggregateTransferProgress(),
+                progress = fileTransfers.values.singleOrNull()?.fraction ?: aggregateTransferProgress(),
+                transferring = notices.isNotEmpty(),
             ),
         )
         SyncServiceController.report(

@@ -20,6 +20,7 @@ class SyncServiceNotification(private val context: Context) {
         policy: DiscoveryPolicy,
         syncing: Boolean = false,
         progress: Float? = null,
+        transferring: Boolean = false,
     ): Notification {
         val interval = formatInterval(policy.intervalMinutes)
         val window = formatWindow(policy.windowSeconds)
@@ -34,10 +35,10 @@ class SyncServiceNotification(private val context: Context) {
             .setContentText(detail)
             .setStyle(
                 NotificationCompat.BigTextStyle().bigText(
-                    "$detail\n$scheduleSummary\nUse the controls below to sync now or change the schedule.",
+                    if (transferring) detail else "$detail\n$scheduleSummary\nUse the controls below to sync now or change the schedule.",
                 ),
             )
-            .setSubText(if (policy.alwaysOnDiscovery) "Discovery always on" else "Every $interval · $window window")
+            .setSubText(if (transferring) null else if (policy.alwaysOnDiscovery) "Discovery always on" else "Every $interval · $window window")
             .setContentIntent(openAppIntent())
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -45,18 +46,21 @@ class SyncServiceNotification(private val context: Context) {
             .setShowWhen(false)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-            .addAction(0, "Interval: ${shortInterval(policy.intervalMinutes)}", serviceAction(
-                requestCode = 2101,
-                action = SyncForegroundService.ACTION_CYCLE_INTERVAL,
-            ))
-            .addAction(0, "Window: ${shortWindow(policy.windowSeconds)}", serviceAction(
-                requestCode = 2102,
-                action = SyncForegroundService.ACTION_CYCLE_WINDOW,
-            ))
-            .addAction(0, "Sync now", serviceAction(
-                requestCode = 2103,
-                action = SyncForegroundService.ACTION_REFRESH,
-            ))
+        if (!transferring) {
+            builder
+                .addAction(0, "Interval: ${shortInterval(policy.intervalMinutes)}", serviceAction(
+                    requestCode = 2101,
+                    action = SyncForegroundService.ACTION_CYCLE_INTERVAL,
+                ))
+                .addAction(0, "Window: ${shortWindow(policy.windowSeconds)}", serviceAction(
+                    requestCode = 2102,
+                    action = SyncForegroundService.ACTION_CYCLE_WINDOW,
+                ))
+                .addAction(0, "Sync now", serviceAction(
+                    requestCode = 2103,
+                    action = SyncForegroundService.ACTION_REFRESH,
+                ))
+        }
         if (syncing) {
             if (progress == null) builder.setProgress(0, 0, true)
             else builder.setProgress(100, (progress.coerceIn(0f, 1f) * 100).toInt(), false)
