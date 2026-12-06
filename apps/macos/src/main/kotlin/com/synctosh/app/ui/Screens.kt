@@ -1,6 +1,8 @@
 package com.synctosh.app.ui
 
 import com.syncdroid.shared.sync.LiveFileTransfer
+import com.syncdroid.shared.ui.FileTransferCard
+import com.syncdroid.shared.ui.lastFolderTransferLabel
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -139,6 +141,9 @@ fun SyncScreen(
     onJoinMesh: () -> Unit,
     fileTransfers: Map<String, LiveFileTransfer> = emptyMap(),
 ) {
+    val liveFolders = fileTransfers.values.mapNotNullTo(mutableSetOf()) { it.folderId }
+    val remainingFolders = folders.filter { it.folderId !in liveFolders }
+    val showFolderSummary = liveFolders.isEmpty() || remainingFolders.any { it.bindingState == LocalFolderBindingState.CONFIGURED }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth >= WIDE_SCREEN_BREAKPOINT
         LazyColumn(
@@ -149,12 +154,12 @@ fun SyncScreen(
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(if (fileTransfers.isEmpty()) runtimeStatus else "Sync in progress", style = MaterialTheme.typography.displaySmall)
-                    fileTransfers.forEach { (peerId, transfer) ->
-                        Column {
-                            Text(transfer.path, style = MaterialTheme.typography.titleMedium)
-                            Text(transfer.detail(peers.find { it.deviceId == peerId }?.name ?: peerId), style = MaterialTheme.typography.bodyMedium)
+                    fileTransfers.entries.sortedByDescending { entry -> folders.find { it.folderId == entry.value.folderId }?.lastFileSyncMillis }
+                        .forEach { (peerId, transfer) ->
+                            val folder = folders.find { it.folderId == transfer.folderId }
+                            FileTransferCard(transfer, peers.find { it.deviceId == peerId }?.name ?: peerId.take(8),
+                                folder?.displayName ?: if (transfer.folderId == null) "Chat attachments" else "Shared folder")
                         }
-                    }
                     Text(
                         meshName?.let { "Connected to $it." } ?: "Start a new mesh for your devices, or join one using a pairing code.",
                         style = MaterialTheme.typography.bodyLarge,
@@ -192,10 +197,10 @@ fun SyncScreen(
                         }
                         Column(Modifier.weight(0.9f), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                             SyncMetrics(peers, folders)
-                            Column {
-                                SectionLabel("ACTIVE FOLDERS")
+                            if (showFolderSummary) Column {
+                                SectionLabel(if (liveFolders.isEmpty()) "ACTIVE FOLDERS" else "OTHER ACTIVE FOLDERS")
                                 Spacer(Modifier.height(8.dp))
-                                ActiveFoldersSummary(folders)
+                                ActiveFoldersSummary(remainingFolders)
                             }
                         }
                     }
@@ -210,10 +215,10 @@ fun SyncScreen(
                     )
                 }
                 item { SyncMetrics(peers, folders) }
-                item {
-                    SectionLabel("ACTIVE FOLDERS")
+                if (showFolderSummary) item {
+                    SectionLabel(if (liveFolders.isEmpty()) "ACTIVE FOLDERS" else "OTHER ACTIVE FOLDERS")
                     Spacer(Modifier.height(8.dp))
-                    ActiveFoldersSummary(folders)
+                    ActiveFoldersSummary(remainingFolders)
                 }
             }
         }
@@ -282,13 +287,14 @@ private fun ActiveFoldersSummary(folders: List<MeshFolder>) {
         )
     } else {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            configured.forEach { folder ->
+            configured.sortedByDescending { it.lastFileSyncMillis }.forEach { folder ->
                 Surface(
                     color = MaterialTheme.colorScheme.surface,
                     shape = androidx.compose.foundation.shape.RoundedCornerShape(14.dp),
                 ) {
                     Column(Modifier.fillMaxWidth().padding(14.dp)) {
                         Text(folder.displayName, style = MaterialTheme.typography.titleMedium)
+                        Text(lastFolderTransferLabel(folder.lastFileSyncMillis), style = MaterialTheme.typography.bodySmall)
                         Text(
                             folder.localPath.orEmpty(),
                             style = MaterialTheme.typography.bodySmall,

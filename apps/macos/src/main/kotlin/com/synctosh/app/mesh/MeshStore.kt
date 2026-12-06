@@ -49,6 +49,7 @@ data class MeshFolder(
     val createdByDeviceId: String,
     val bindingState: LocalFolderBindingState,
     val localPath: String?,
+    val lastFileSyncMillis: Long? = null,
 )
 
 data class FileVersion(
@@ -424,7 +425,13 @@ class MeshStore(databasePath: Path = defaultDatabasePath()) : AutoCloseable {
     @Synchronized
     fun folders(groupId: String, localDeviceId: String): List<MeshFolder> = connection.prepareStatement(
         """SELECT f.folder_id, f.group_id, f.display_name, f.include_patterns, f.exclude_patterns,
-                  f.signer_device_id, b.state, b.local_path
+                  f.signer_device_id, b.state, b.local_path,
+                  NULLIF(MAX(
+                      COALESCE((SELECT MAX(t.finished_at) FROM folder_transfers t WHERE t.folder_id = f.folder_id), 0),
+                      COALESCE((SELECT MAX(r.synced_at) FROM file_sync_receipts r WHERE r.folder_id = f.folder_id), 0),
+                      COALESCE((SELECT MAX(h.created_at_millis) FROM file_history h WHERE h.folder_id = f.folder_id
+                          AND (h.action = 'SYNCED' OR (h.action = 'DELETED' AND h.source_device_id <> b.device_id))), 0)
+                  ), 0)
            FROM mesh_folders AS f
            LEFT JOIN local_folder_bindings AS b
              ON b.folder_id = f.folder_id AND b.device_id = ?
@@ -1798,7 +1805,7 @@ class MeshStore(databasePath: Path = defaultDatabasePath()) : AutoCloseable {
     private fun ResultSet.folder() = MeshFolder(
         getString(1), getString(2), getString(3), decodeList(getString(4)), decodeList(getString(5)), getString(6),
         getString(7)?.let(LocalFolderBindingState::valueOf) ?: LocalFolderBindingState.PENDING_CONFIGURATION,
-        getString(8),
+        getString(8), getLong(9).takeUnless { wasNull() },
     )
     private fun ResultSet.storedFolder() = StoredFolder(
         getString(1), getString(2), getString(3), decodeList(getString(4)), decodeList(getString(5)), getString(6),

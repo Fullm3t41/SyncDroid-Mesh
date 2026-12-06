@@ -143,6 +143,7 @@ data class LocalFolderView(
     val bindingState: String,
     val deletionPolicy: String,
     val createdByDeviceId: String,
+    val lastFileSyncMillis: Long? = null,
 )
 
 @Entity(

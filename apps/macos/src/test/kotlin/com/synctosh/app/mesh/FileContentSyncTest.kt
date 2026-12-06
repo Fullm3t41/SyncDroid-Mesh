@@ -70,6 +70,10 @@ class FileContentSyncTest {
                     assertTrue(events.filterNotNull().any { it.completedBytes == largeContent.size.toLong() && it.totalBytes == it.completedBytes })
                     assertEquals(null, events.last())
                 }
+                val lastFileSync = secondStore.folders(profile.groupId, secondIdentity.deviceId).single().lastFileSyncMillis
+                assertTrue(lastFileSync != null)
+                syncOnce(firstStore, firstIdentity, profile, secondStore, secondIdentity, secondProfile)
+                assertEquals(lastFileSync, secondStore.folders(profile.groupId, secondIdentity.deviceId).single().lastFileSyncMillis)
                 val received = secondStore.recentTransfers(folder.folderId)
                 val sent = firstStore.recentTransfers(folder.folderId)
                 assertEquals(2, sent.size)

@@ -21,9 +21,11 @@ class SyncServiceNotificationTest {
             val file = LiveFileTransfer("nested/slot.sav", direction, 2_097_152L, "folder-id", 100L, 50L)
             val notice = file.notice("Odin", "Game saves")
             val notification = builder.build(notice.title, "${notice.location}\n${notice.progress}",
-                policy, syncing = true, progress = file.fraction, transferring = true)
+                policy, syncing = true, progress = file.fraction, transferring = true, compactTitle = notice.compactTitle)
             val title = if (direction == TransferDirection.Sending) "Sending to Odin" else "Receiving from Odin"
-            assertEquals(title, notification.extras.getString(Notification.EXTRA_TITLE))
+            val verb = if (direction == TransferDirection.Sending) "Sending" else "Receiving"
+            assertEquals("$verb · Game saves / slot.sav", notification.extras.getString(Notification.EXTRA_TITLE))
+            assertEquals(title, notification.extras.getCharSequence(Notification.EXTRA_TITLE_BIG).toString())
             val detail = notification.extras.getCharSequence(Notification.EXTRA_BIG_TEXT).toString()
             assertTrue(detail.startsWith("Game saves / nested/slot.sav"))
             assertTrue(detail.contains("2.0 MB/s") && detail.contains("50%"))

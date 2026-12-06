@@ -2,6 +2,8 @@ package com.syncdroid.app.ui
 
 import kotlinx.coroutines.flow.combine
 import com.syncdroid.shared.sync.FolderTransferEntry
+import com.syncdroid.shared.ui.FileTransferCard
+import com.syncdroid.shared.ui.lastFolderTransferLabel
 import com.syncdroid.shared.ui.FolderLiveTransfers
 import com.syncdroid.shared.ui.FolderTransferHistory
 import com.syncdroid.shared.sync.LiveFileTransfer
@@ -210,7 +212,6 @@ import com.syncdroid.app.sync.ConflictVersionDetails
 import com.syncdroid.app.sync.FolderDeletionPolicy
 import com.syncdroid.app.sync.FolderExceptionRepository
 import com.syncdroid.app.sync.SyncStatusStore
-import com.syncdroid.app.sync.detailedSyncTimestamp
 import com.syncdroid.app.sync.relativeLastSyncLabel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
@@ -437,16 +438,16 @@ fun SyncDroidApp(openFoldersRequest: Int = 0) {
             includes = JSONArray(folder.includePatternsJson).toStringList(),
             excludes = JSONArray(folder.excludePatternsJson).toStringList(),
         )
-        val lastFolderSync = syncStatusStore.lastSuccessfulFolderSyncMillis(folder.folderId)
         val hasConflict = unresolvedConflicts.any { it.folderId == folder.folderId }
         SaveFolder(
             game = folder.displayName,
+            lastFileSyncMillis = folder.lastFileSyncMillis,
             path = folder.localLocation.orEmpty(),
             level = 0,
             updatedOn = when {
                 folder.bindingState == LocalFolderBindingState.PENDING_CONFIGURATION.name -> "Needs a local folder"
                 folder.bindingState == LocalFolderBindingState.DECLINED.name -> "Declined on this device"
-                else -> detailedSyncTimestamp(lastFolderSync)
+                else -> lastFolderTransferLabel(folder.lastFileSyncMillis)
             },
             copies = 1,
             status = when {
@@ -463,7 +464,10 @@ fun SyncDroidApp(openFoldersRequest: Int = 0) {
             supportsFolderSettings = true,
         )
     }
-    val configuredSaves = legacySaves + meshSaves
+    val configuredSaves = (legacySaves + meshSaves).sortedWith(
+        compareByDescending<SaveFolder> { it.lastFileSyncMillis }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.game }
+            .thenBy { it.meshFolderId },
+    )
     val peerDevices = meshDevices
         .filter { it.deviceId != identity.deviceId && it.trustState == "TRUSTED" }
         .map { device ->
@@ -1928,6 +1932,8 @@ private fun SyncScreen(
     onPairDevice: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val liveFolders = fileTransfers.values.mapNotNullTo(mutableSetOf()) { it.folderId }
+    val remainingFolders = folders.filter { it.status != SaveStatus.Configure && it.status != SaveStatus.Declined && it.meshFolderId !in liveFolders }
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 22.dp),
@@ -1948,14 +1954,14 @@ private fun SyncScreen(
                 }
             }
         }
-        fileTransfers.forEach { (peerId, transfer) ->
-            item(key = peerId) {
-                Column {
-                    Text(transfer.path, style = MaterialTheme.typography.titleMedium)
-                    Text(transfer.detail(peers.find { it.deviceId == peerId }?.name ?: peerId), style = MaterialTheme.typography.bodyMedium)
+        fileTransfers.entries.sortedByDescending { entry -> folders.find { it.meshFolderId == entry.value.folderId }?.lastFileSyncMillis }
+            .forEach { (peerId, transfer) ->
+                item(key = peerId) {
+                    val folder = folders.find { it.meshFolderId == transfer.folderId }
+                    FileTransferCard(transfer, peers.find { it.deviceId == peerId }?.name ?: peerId.take(8),
+                        folder?.game ?: if (transfer.folderId == null) "Chat attachments" else "Shared folder")
                 }
             }
-        }
         item { LocalMeshHeader(syncAllowed, wifiGateEnabled, currentSsid, peers.count { it.online }) }
         if (peers.isEmpty()) {
             item {
@@ -1990,14 +1996,12 @@ private fun SyncScreen(
         }
         if (folders.isEmpty()) {
             item { EmptyStateCard("No folders yet", "Add a folder to start building this mesh.") }
-        } else {
+        } else if (remainingFolders.isNotEmpty()) {
             item {
-                SectionLabel("ACTIVE FOLDERS")
+                SectionLabel(if (liveFolders.isEmpty()) "ACTIVE FOLDERS" else "OTHER ACTIVE FOLDERS")
                 Spacer(Modifier.height(8.dp))
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    folders.filter {
-                        it.status != SaveStatus.Configure && it.status != SaveStatus.Declined
-                    }.forEach { folder ->
+                    remainingFolders.forEach { folder ->
                         Surface(
                             color = MaterialTheme.colorScheme.surface,
                             shape = RoundedCornerShape(15.dp),

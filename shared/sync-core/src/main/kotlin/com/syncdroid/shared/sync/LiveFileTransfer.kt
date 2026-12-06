@@ -30,12 +30,14 @@ data class LiveFileTransfer(
         val folder = folderName ?: if (folderId == null) "Chat attachments" else "Shared folder"
         val stats = listOfNotNull(bytesPerSecond?.let(::formatTransferRate),
             fraction?.let { "${(it * 100).toInt()}% ${if (direction == TransferDirection.Sending) "sent this session" else "received"}" })
-        return TransferNotice(directionLabel(peerName.singleLine()), "${folder.singleLine()} / ${path.singleLine()}",
+        val verb = if (direction == TransferDirection.Sending) "Sending" else "Receiving"
+        val compactTitle = "$verb · ${folder.singleLine()} / ${path.substringAfterLast('/').singleLine()}"
+        return TransferNotice(compactTitle, directionLabel(peerName.singleLine()), "${folder.singleLine()} / ${path.singleLine()}",
             stats.joinToString(" · ").ifEmpty { "Measuring speed…" })
     }
 }
 
-data class TransferNotice(val title: String, val location: String, val progress: String) {
+data class TransferNotice(val compactTitle: String, val title: String, val location: String, val progress: String) {
     fun lines() = listOf(title, location, progress)
 }
 

@@ -21,6 +21,7 @@ class SyncServiceNotification(private val context: Context) {
         syncing: Boolean = false,
         progress: Float? = null,
         transferring: Boolean = false,
+        compactTitle: String = title,
     ): Notification {
         val interval = formatInterval(policy.intervalMinutes)
         val window = formatWindow(policy.windowSeconds)
@@ -31,10 +32,10 @@ class SyncServiceNotification(private val context: Context) {
         }
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_syncdroid)
-            .setContentTitle(title)
+            .setContentTitle(compactTitle)
             .setContentText(detail)
             .setStyle(
-                NotificationCompat.BigTextStyle().bigText(
+                NotificationCompat.BigTextStyle().also { if (transferring) it.setBigContentTitle(title) }.bigText(
                     if (transferring) detail else "$detail\n$scheduleSummary\nUse the controls below to sync now or change the schedule.",
                 ),
             )

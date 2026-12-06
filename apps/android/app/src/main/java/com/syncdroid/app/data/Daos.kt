@@ -119,7 +119,12 @@ interface SyncDao {
     @Query(
         """
         SELECT f.folderId, f.displayName, f.includePatternsJson, f.excludePatternsJson,
-               b.localLocation, b.state AS bindingState, f.deletionPolicy, f.createdByDeviceId
+               b.localLocation, b.state AS bindingState, f.deletionPolicy, f.createdByDeviceId,
+               NULLIF(MAX(
+                   COALESCE((SELECT MAX(t.finishedAtMillis) FROM folder_transfers t WHERE t.folderId = f.folderId), 0),
+                   COALESCE((SELECT MAX(e.createdAtMillis) FROM activity_events e WHERE e.folderId = f.folderId
+                       AND (e.action = 'SYNCED' OR (e.action = 'DELETED' AND e.sourceDeviceId <> :deviceId))), 0)
+               ), 0) AS lastFileSyncMillis
         FROM sync_folders AS f
         INNER JOIN local_folder_bindings AS b ON b.folderId = f.folderId
         WHERE b.deviceId = :deviceId AND f.groupId = :groupId AND f.enabled = 1

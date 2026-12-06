@@ -42,25 +42,37 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun FolderLiveTransfers(folderId: String, active: Map<String, LiveFileTransfer>, devices: Map<String, String>) {
     active.filterValues { it.folderId == folderId }.forEach { (peerId, file) ->
-        Surface(modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
-            color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.10f),
-            contentColor = MaterialTheme.colorScheme.onSurface, shape = RoundedCornerShape(12.dp)) {
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(file.path, style = MaterialTheme.typography.titleSmall)
-                Text(file.detail(devices[peerId] ?: peerId.take(8)), style = MaterialTheme.typography.bodySmall)
-                file.totalBytes?.let { total ->
-                    val fraction = if (total == 0L) 1f else (file.completedBytes.toDouble() / total).toFloat().coerceIn(0f, 1f)
-                    LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth(),
-                        color = MaterialTheme.colorScheme.secondary,
-                        trackColor = MaterialTheme.colorScheme.secondary.copy(alpha = 0.2f))
-                    val verb = if (file.direction == TransferDirection.Sending) "sent this session" else "received"
-                    Text("${(fraction * 100).toInt()}% · ${sizeLabel(file.completedBytes)} of ${sizeLabel(total)} $verb",
-                        style = MaterialTheme.typography.labelMedium)
-                }
+        FileTransferCard(file, devices[peerId] ?: peerId.take(8), modifier = Modifier.padding(top = 10.dp))
+    }
+}
+
+@Composable
+internal fun FileTransferCard(file: LiveFileTransfer, peer: String, folderName: String? = null, modifier: Modifier = Modifier) {
+    Surface(modifier = modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.10f),
+        contentColor = MaterialTheme.colorScheme.onSurface, shape = RoundedCornerShape(12.dp)) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            folderName?.let { Text(it, style = MaterialTheme.typography.titleMedium) }
+            Text(file.path, style = MaterialTheme.typography.titleSmall)
+            Text(file.detail(peer), style = MaterialTheme.typography.bodySmall)
+            val fraction = file.fraction
+            if (fraction != null) {
+                LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth(),
+                    color = MaterialTheme.colorScheme.secondary,
+                    trackColor = MaterialTheme.colorScheme.secondary.copy(alpha = 0.2f))
+            } else {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.secondary)
             }
+            val verb = if (file.direction == TransferDirection.Sending) "sent this session" else "received"
+            val amount = sizeLabel(file.completedBytes)
+            val detail = file.totalBytes?.let { "${((fraction ?: 0f) * 100).toInt()}% · $amount of ${sizeLabel(it)}" } ?: amount
+            Text("$detail $verb", style = MaterialTheme.typography.labelMedium)
         }
     }
 }
+
+internal fun lastFolderTransferLabel(millis: Long?): String = millis?.let {
+    "Last file sync ${DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(it))}"
+} ?: "No file sync recorded"
 
 @Composable
 internal fun FolderTransferHistory(

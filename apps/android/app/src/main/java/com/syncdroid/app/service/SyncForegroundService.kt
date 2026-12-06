@@ -527,6 +527,11 @@ class SyncForegroundService : Service() {
                 syncing = activePeers.isNotEmpty(),
                 progress = fileTransfers.values.singleOrNull()?.fraction ?: aggregateTransferProgress(),
                 transferring = notices.isNotEmpty(),
+                compactTitle = when {
+                    single != null -> single.compactTitle
+                    notices.isNotEmpty() -> "${notices.first().compactTitle} (+${notices.size - 1})"
+                    else -> foregroundTitle
+                },
             ),
         )
         SyncServiceController.report(
