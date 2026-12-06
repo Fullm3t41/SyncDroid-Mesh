@@ -23,6 +23,7 @@ data class SaveFolder(
     val overwriteOnly: Boolean = false,
     val exceptionCount: Int = 0,
     val supportsFolderSettings: Boolean = false,
+    val lastFileSyncMillis: Long? = null,
 )
 
 enum class SaveStatus { Synced, Syncing, Conflict, Configure, Declined }

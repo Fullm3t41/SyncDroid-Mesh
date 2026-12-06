@@ -1,4 +1,4 @@
-package com.synctosh.app.ui
+package com.syncdroid.shared.ui
 
 import kotlin.math.PI
 import kotlin.math.abs
@@ -8,7 +8,7 @@ import kotlin.math.max
 import kotlin.math.sin
 
 internal data class MeshMapPosition(val x: Int, val y: Int)
-internal data class MeshMapPlan(val height: Int, val positions: List<MeshMapPosition>)
+internal data class MeshMapPlan(val height: Int, val positions: List<MeshMapPosition>, val radial: Boolean)
 
 /** Heights include every wrapped label. Item zero is the local device. */
 internal fun planMeshMap(
@@ -35,16 +35,16 @@ internal fun planMeshMap(
             else radiusY = max(radiusY, ((heights[i] + heights[j]) / 2.0 + gap + 2) / separation)
         }
     }
-    if (ringFits) {
+    if (ringFits && radiusY <= minimumHeight * 0.62) {
         val tops = heights.indices.map { ys[it] * radiusY - heights[it] / 2.0 }
         val top = tops.min()
         val bottom = heights.indices.maxOf { tops[it] + heights[it] }
-        val height = max(minimumHeight, ceil(bottom - top).toInt() + padding * 2)
+        val height = ceil(bottom - top).toInt() + padding * 2
         val extra = (height - (bottom - top) - padding * 2) / 2
         return MeshMapPlan(height, heights.indices.map {
             MeshMapPosition((xs[it] - nodeWidth / 2.0).toInt(),
                 (tops[it] - top + padding + extra).toInt())
-        })
+        }, radial = true)
     }
 
     // Preserve readable text at narrow widths and large device counts instead of shrinking nodes.
@@ -58,5 +58,5 @@ internal fun planMeshMap(
         }
         y += row.maxOf { heights[it] } + gap
     }
-    return MeshMapPlan(max(minimumHeight, y - gap + padding), positions)
+    return MeshMapPlan(y - gap + padding, positions, radial = false)
 }

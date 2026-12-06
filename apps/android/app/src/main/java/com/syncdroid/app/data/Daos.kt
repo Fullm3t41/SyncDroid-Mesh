@@ -1,5 +1,6 @@
 package com.syncdroid.app.data
 
+import com.syncdroid.shared.sync.RECENT_TRANSFERS_PER_FOLDER
 import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
@@ -118,7 +119,12 @@ interface SyncDao {
     @Query(
         """
         SELECT f.folderId, f.displayName, f.includePatternsJson, f.excludePatternsJson,
-               b.localLocation, b.state AS bindingState, f.deletionPolicy, f.createdByDeviceId
+               b.localLocation, b.state AS bindingState, f.deletionPolicy, f.createdByDeviceId,
+               NULLIF(MAX(
+                   COALESCE((SELECT MAX(t.finishedAtMillis) FROM folder_transfers t WHERE t.folderId = f.folderId), 0),
+                   COALESCE((SELECT MAX(e.createdAtMillis) FROM activity_events e WHERE e.folderId = f.folderId
+                       AND (e.action = 'SYNCED' OR (e.action = 'DELETED' AND e.sourceDeviceId <> :deviceId))), 0)
+               ), 0) AS lastFileSyncMillis
         FROM sync_folders AS f
         INNER JOIN local_folder_bindings AS b ON b.folderId = f.folderId
         WHERE b.deviceId = :deviceId AND f.groupId = :groupId AND f.enabled = 1
@@ -161,6 +167,16 @@ interface SyncDao {
 
     @Query("UPDATE sync_folders SET deletionPolicy = :policy WHERE folderId = :folderId")
     suspend fun setDeletionPolicy(folderId: String, policy: String)
+
+    @Query("SELECT * FROM sync_exception_events WHERE signerDeviceId = :deviceId ORDER BY folderId, relativePath")
+    fun observeExceptionEventsForDevice(deviceId: String): Flow<List<SyncExceptionEventEntity>>
+
+    @Query("DELETE FROM file_versions WHERE folderId=:folderId AND relativePath=:path")
+    suspend fun forgetExcludedVersion(folderId: String, path: String)
+
+    @Query("""UPDATE folder_index_states SET maxSequence=0, metadataReceivedSequence=0, contentAppliedSequence=0
+        WHERE folderId=:folderId AND deviceId<>:localDeviceId""")
+    suspend fun requestPeerIndexesAgain(folderId: String, localDeviceId: String)
 
     @Query("SELECT * FROM sync_exceptions WHERE folderId = :folderId AND active = 1 ORDER BY relativePath")
     fun observeActiveExceptions(folderId: String): Flow<List<SyncExceptionEntity>>
@@ -333,6 +349,25 @@ interface SyncDao {
 
 @Dao
 interface ActivityDao {
+    @Insert
+    suspend fun insertTransfer(transfer: FolderTransferEntity)
+
+    @Query("""DELETE FROM folder_transfers WHERE folderId = :folderId AND id NOT IN
+        (SELECT id FROM folder_transfers WHERE folderId = :folderId ORDER BY id DESC LIMIT :limit)""")
+    suspend fun trimTransfers(folderId: String, limit: Int = RECENT_TRANSFERS_PER_FOLDER)
+
+    @Transaction
+    suspend fun recordTransfer(entry: FolderTransferEntity) {
+        insertTransfer(entry)
+        trimTransfers(entry.transfer.folderId)
+    }
+
+    @Query("""SELECT t.folderId, t.path, t.peerId, t.direction, t.sizeBytes, t.contentSha256, t.finishedAtMillis,
+        EXISTS(SELECT 1 FROM file_versions f WHERE f.folderId=t.folderId AND f.relativePath=t.path AND
+            f.deleted=0 AND f.contentSha256=t.contentSha256) AS isCurrent
+        FROM folder_transfers t WHERE t.folderId=:folderId ORDER BY t.id DESC""")
+    fun observeTransfers(folderId: String): Flow<List<FolderTransferWithVersion>>
+
     @Query("SELECT * FROM activity_events WHERE folderId = :folderId AND relativePath = :relativePath AND recoveryPath IS NOT NULL")
     suspend fun recoveriesForFile(folderId: String, relativePath: String): List<ActivityEventEntity>
 

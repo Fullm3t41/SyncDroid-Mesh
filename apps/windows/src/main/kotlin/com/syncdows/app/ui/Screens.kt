@@ -1,6 +1,11 @@
 package com.syncdows.app.ui
 
 import androidx.compose.foundation.background
+import com.syncdroid.shared.sync.LiveFileTransfer
+import com.syncdroid.shared.ui.DesktopSyncHeader
+import com.syncdroid.shared.ui.FolderLiveTransfers
+import com.syncdroid.shared.ui.FileTransferCard
+import com.syncdroid.shared.ui.lastFolderTransferLabel
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -81,6 +86,7 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
@@ -138,7 +144,10 @@ fun SyncScreen(
     onCloseToNotificationBar: () -> Unit,
     onStartMesh: () -> Unit,
     onJoinMesh: () -> Unit,
+    fileTransfers: Map<String, LiveFileTransfer> = emptyMap(),
 ) {
+    val deviceNames = peers.associate { it.deviceId to it.name }
+    val syncing = busy || fileTransfers.isNotEmpty() || peers.any { it.syncing }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth >= WIDE_SCREEN_BREAKPOINT
         WindowsTouchLazyColumn(
@@ -147,58 +156,36 @@ fun SyncScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             item {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(runtimeStatus, style = MaterialTheme.typography.displaySmall)
-                    Text(
-                        meshName?.let { "Connected to $it." } ?: "Start a new mesh for your devices, or join one using a pairing code.",
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (meshName == null) {
-                            Button(onClick = onStartMesh) { Text("Start a mesh") }
-                            OutlinedButton(onClick = onJoinMesh) { Text("Join with code") }
-                        } else {
-                            Button(onClick = onSyncNow, enabled = !busy) {
-                                Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(17.dp))
-                                Spacer(Modifier.width(7.dp))
-                                Text("Sync now")
-                            }
-                            OutlinedButton(onClick = onCloseToNotificationBar) {
-                                Icon(Icons.Rounded.Computer, contentDescription = null, modifier = Modifier.size(17.dp))
-                                Spacer(Modifier.width(7.dp))
-                                Text(if (backgroundServiceEnabled) "Close to system tray" else "Close SyncDows")
-                            }
-                        }
-                    }
-                }
-            }
-            item { MeshStatusCard(meshName, peers) }
-            item {
-                LocalMeshView(
-                    currentDevice = deviceName,
-                    peers = peers,
-                    onRenameCurrentDevice = onRenameDevice,
+                DesktopSyncHeader(
+                    wide = wide,
+                    meshName = meshName,
+                    status = if (fileTransfers.isEmpty()) runtimeStatus else "Sync in progress",
+                    syncing = syncing,
+                    closeLabel = if (backgroundServiceEnabled) "Close to system tray" else "Close SyncDows",
+                    onSyncNow = onSyncNow,
+                    onClose = onCloseToNotificationBar,
+                    onStartMesh = onStartMesh,
+                    onJoinMesh = onJoinMesh,
                 )
             }
             if (wide) {
                 item {
                     Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.Top) {
+                        Column(Modifier.weight(1f)) { MeshStatusCard(meshName, peers) }
                         Column(Modifier.weight(1f)) { SyncMetrics(peers, folders) }
-                        Column(Modifier.weight(1f)) {
-                            SectionLabel("ACTIVE FOLDERS")
-                            Spacer(Modifier.height(8.dp))
-                            ActiveFoldersSummary(folders)
-                        }
+                    }
+                }
+                item {
+                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.Top) {
+                        LocalMeshView(deviceName, peers, onRenameDevice, Modifier.weight(1f).testTag("sync-device-web"))
+                        ActiveFoldersSummary(folders, fileTransfers, deviceNames, Modifier.weight(1f).testTag("sync-active-folders"))
                     }
                 }
             } else {
+                item { MeshStatusCard(meshName, peers) }
                 item { SyncMetrics(peers, folders) }
-                item {
-                    SectionLabel("ACTIVE FOLDERS")
-                    Spacer(Modifier.height(8.dp))
-                    ActiveFoldersSummary(folders)
-                }
+                item { LocalMeshView(deviceName, peers, onRenameDevice) }
+                item { ActiveFoldersSummary(folders, fileTransfers, deviceNames) }
             }
         }
     }
@@ -249,35 +236,53 @@ private fun SyncMetrics(peers: List<MeshPeer>, folders: List<MeshFolder>) {
 }
 
 @Composable
-private fun ActiveFoldersSummary(folders: List<MeshFolder>) {
-    val configured = folders.filter { it.bindingState == LocalFolderBindingState.CONFIGURED }
-    if (configured.isEmpty()) {
-        EmptyStateCard(
-            if (folders.any { it.bindingState == LocalFolderBindingState.PENDING_CONFIGURATION }) {
-                "Folder configuration needed"
-            } else {
-                "No active folders"
-            },
-            if (folders.any { it.bindingState == LocalFolderBindingState.PENDING_CONFIGURATION }) {
-                "Open Folders and choose a local location before synchronization begins."
-            } else {
-                "Add a folder after starting or joining a mesh."
-            },
-        )
-    } else {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            configured.forEach { folder ->
-                Surface(
-                    color = MaterialTheme.colorScheme.surface,
-                    shape = androidx.compose.foundation.shape.RoundedCornerShape(14.dp),
-                ) {
-                    Column(Modifier.fillMaxWidth().padding(14.dp)) {
-                        Text(folder.displayName, style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            folder.localPath.orEmpty(),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+private fun ActiveFoldersSummary(
+    folders: List<MeshFolder>,
+    transfers: Map<String, LiveFileTransfer>,
+    deviceNames: Map<String, String>,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier.fillMaxWidth()) {
+        SectionLabel("ACTIVE FOLDERS")
+        Spacer(Modifier.height(8.dp))
+        val configured = folders.filter { it.bindingState == LocalFolderBindingState.CONFIGURED }
+        val activeIds = transfers.values.mapNotNullTo(mutableSetOf()) { it.folderId }
+        val configuredIds = configured.mapTo(mutableSetOf()) { it.folderId }
+        transfers.filterValues { it.folderId !in configuredIds }.forEach { (peerId, file) ->
+            FileTransferCard(file, deviceNames[peerId] ?: peerId.take(8),
+                if (file.folderId == null) "Chat attachments" else "Shared folder")
+        }
+        if (configured.isEmpty()) {
+            EmptyStateCard(
+                if (folders.any { it.bindingState == LocalFolderBindingState.PENDING_CONFIGURATION }) {
+                    "Folder configuration needed"
+                } else {
+                    "No active folders"
+                },
+                if (folders.any { it.bindingState == LocalFolderBindingState.PENDING_CONFIGURATION }) {
+                    "Open Folders and choose a local location before synchronization begins."
+                } else {
+                    "Add a folder after starting or joining a mesh."
+                },
+            )
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                configured.sortedWith(compareByDescending<MeshFolder> { it.folderId in activeIds }
+                    .thenByDescending { it.lastFileSyncMillis }).forEach { folder ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        shape = androidx.compose.foundation.shape.RoundedCornerShape(14.dp),
+                    ) {
+                        Column(Modifier.fillMaxWidth().padding(14.dp)) {
+                            Text(folder.displayName, style = MaterialTheme.typography.titleMedium)
+                            Text(lastFolderTransferLabel(folder.lastFileSyncMillis), style = MaterialTheme.typography.bodySmall)
+                            Text(
+                                folder.localPath.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            FolderLiveTransfers(folder.folderId, transfers, deviceNames)
+                        }
                     }
                 }
             }
@@ -298,6 +303,9 @@ fun FoldersScreen(
     loadManagedFiles: suspend (String) -> List<com.syncdows.app.mesh.ManagedFile>,
     onDeleteFile: suspend (String, String, Boolean) -> Unit,
     onRestoreFile: suspend (String, String) -> Unit,
+    activeFolders: Set<String> = emptySet(),
+    liveDetails: @Composable (MeshFolder) -> Unit = {},
+    recentDetails: @Composable (MeshFolder) -> Unit = {},
 ) {
     var manageFolder by remember { mutableStateOf<MeshFolder?>(null) }
     manageFolder?.let { folder ->
@@ -376,29 +384,27 @@ fun FoldersScreen(
                         )
                     } else {
                         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            folders.forEach { folder ->
-                                MeshFolderCard(
-                                    folder,
-                                    cloudPolicy,
-                                    onConfigureFolder,
-                                    onDeclineFolder,
-                                    onOpenFolder,
-                                    onCloudFolderChanged,
-                                    { manageFolder = it },
-                                )
+                            folders.sortedByDescending { it.folderId in activeFolders }.forEach { folder ->
+                                androidx.compose.runtime.key(folder.folderId) {
+                                    MeshFolderCard(
+                                        folder, cloudPolicy, onConfigureFolder, onDeclineFolder,
+                                        onOpenFolder, onCloudFolderChanged, { manageFolder = it },
+                                        liveDetails, recentDetails,
+                                    )
+                                }
                             }
                         }
                     }
                 }
                 if (wide) {
                     Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.Top) {
+                        Box(Modifier.weight(1.3f)) { folderList() }
                         Box(Modifier.weight(1f)) { accessCard() }
-                        Box(Modifier.weight(1f)) { folderList() }
                     }
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                        accessCard()
                         folderList()
+                        accessCard()
                     }
                 }
             }
@@ -431,6 +437,8 @@ private fun MeshFolderCard(
     onOpenFolder: (MeshFolder) -> Unit,
     onCloudFolderChanged: (String, Boolean) -> Unit,
     onManageFiles: (MeshFolder) -> Unit,
+    liveDetails: @Composable (MeshFolder) -> Unit,
+    recentDetails: @Composable (MeshFolder) -> Unit,
 ) {
     var expanded by remember(folder.folderId) { mutableStateOf(false) }
     val summary = when (folder.bindingState) {
@@ -441,9 +449,12 @@ private fun MeshFolderCard(
     ExpandableInfoCard(
         title = folder.displayName,
         summary = summary,
+        alwaysVisible = { liveDetails(folder) },
         expanded = expanded,
         onToggle = { expanded = !expanded },
     ) {
+        recentDetails(folder)
+        Spacer(Modifier.height(14.dp))
         val filters = buildList {
             if (folder.includePatterns.isNotEmpty()) add("Include: ${folder.includePatterns.joinToString()}")
             if (folder.excludePatterns.isNotEmpty()) add("Exclude: ${folder.excludePatterns.joinToString()}")
@@ -792,7 +803,7 @@ fun ChatScreen(
                                 modifier = Modifier.fillMaxWidth(0.82f),
                                 horizontalAlignment = if (ours) Alignment.End else Alignment.Start,
                             ) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                                     Text(author, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                                     Text(
                                         CHAT_TIME_FORMAT.format(

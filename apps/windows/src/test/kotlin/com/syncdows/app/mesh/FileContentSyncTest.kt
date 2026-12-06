@@ -1,5 +1,7 @@
 package com.syncdows.app.mesh
 
+import com.syncdroid.shared.sync.LiveFileTransfer
+import com.syncdroid.shared.sync.TransferDirection
 import java.net.InetAddress
 import java.nio.file.Files
 import java.nio.file.Path
@@ -57,7 +59,27 @@ class FileContentSyncTest {
                 Files.write(firstFile, byteArrayOf(1, 2, 3, 4))
                 val largeContent = ByteArray(2 * 1024 * 1024 + 73) { index -> (index * 31).toByte() }
                 Files.write(firstFolder.resolve("large.sav"), largeContent)
+                val sender = mutableListOf<LiveFileTransfer?>()
+                val receiver = mutableListOf<LiveFileTransfer?>()
+                syncOnce(firstStore, firstIdentity, profile, secondStore, secondIdentity, secondProfile,
+                    firstTransfer = sender::add, secondTransfer = receiver::add)
+                for ((events, direction) in listOf(sender to TransferDirection.Sending, receiver to TransferDirection.Receiving)) {
+                    assertEquals(setOf("large.sav", "nested/slot.sav"), events.filterNotNull().map { it.path }.toSet())
+                    assertTrue(events.filterNotNull().all { it.direction == direction })
+                    assertTrue(events.filterNotNull().all { it.folderId == folder.folderId })
+                    assertTrue(events.filterNotNull().any { it.completedBytes == largeContent.size.toLong() && it.totalBytes == it.completedBytes })
+                    assertEquals(null, events.last())
+                }
+                val lastFileSync = secondStore.folders(profile.groupId, secondIdentity.deviceId).single().lastFileSyncMillis
+                assertTrue(lastFileSync != null)
                 syncOnce(firstStore, firstIdentity, profile, secondStore, secondIdentity, secondProfile)
+                assertEquals(lastFileSync, secondStore.folders(profile.groupId, secondIdentity.deviceId).single().lastFileSyncMillis)
+                val received = secondStore.recentTransfers(folder.folderId)
+                val sent = firstStore.recentTransfers(folder.folderId)
+                assertEquals(2, sent.size)
+                assertEquals(sent.map { it.path }, received.map { it.path })
+                assertTrue(sent.all { it.peerId == secondIdentity.deviceId && it.direction == TransferDirection.Sending })
+                assertTrue(received.all { it.peerId == firstIdentity.deviceId && it.direction == TransferDirection.Receiving })
                 assertContentEquals(byteArrayOf(1, 2, 3, 4), Files.readAllBytes(secondFolder.resolve("nested/slot.sav")))
                 assertContentEquals(largeContent, Files.readAllBytes(secondFolder.resolve("large.sav")))
                 for (path in listOf("nested/slot.sav", "large.sav")) {
@@ -71,6 +93,25 @@ class FileContentSyncTest {
                 Files.write(secondFolder.resolve("nested/slot.sav"), byteArrayOf(9, 8, 7, 6, 5))
                 syncOnce(firstStore, firstIdentity, profile, secondStore, secondIdentity, secondProfile)
                 assertContentEquals(byteArrayOf(9, 8, 7, 6, 5), Files.readAllBytes(firstFile))
+
+                val oldReceipt = received.single { it.path == "nested/slot.sav" }
+                assertFailsWith<IllegalArgumentException> {
+                    FileSyncEngine(secondStore, secondIdentity, secondProfile)
+                        .deleteFromThisDevice(folder.folderId, oldReceipt.path, oldReceipt.contentSha256)
+                }
+                val excluded = received.single { it.path == "large.sav" }
+                val receiverEngine = FileSyncEngine(secondStore, secondIdentity, secondProfile)
+                receiverEngine.deleteFromThisDevice(folder.folderId, excluded.path, excluded.contentSha256)
+                syncOnce(firstStore, firstIdentity, profile, secondStore, secondIdentity, secondProfile)
+                assertFalse(Files.exists(secondFolder.resolve(excluded.path)))
+                assertContentEquals(largeContent, Files.readAllBytes(firstFolder.resolve(excluded.path)))
+                val recovery = requireNotNull(secondStore.activeDeletion(folder.folderId, excluded.path, excluded.contentSha256))
+                FileHistoryRepository(secondStore, secondIdentity.deviceId).recover(recovery.eventId, secondProfile)
+                assertContentEquals(largeContent, Files.readAllBytes(secondFolder.resolve(excluded.path)))
+                receiverEngine.deleteFromThisDevice(folder.folderId, excluded.path, excluded.contentSha256)
+                receiverEngine.allowFileSyncAgain(folder.folderId, excluded.path)
+                syncOnce(firstStore, firstIdentity, profile, secondStore, secondIdentity, secondProfile)
+                assertContentEquals(largeContent, Files.readAllBytes(secondFolder.resolve(excluded.path)))
 
                 Files.delete(firstFile)
                 syncOnce(firstStore, firstIdentity, profile, secondStore, secondIdentity, secondProfile)
@@ -212,13 +253,15 @@ class FileContentSyncTest {
         secondStore: MeshStore,
         secondIdentity: WindowsDeviceIdentity,
         secondProfile: MeshProfile,
+        firstTransfer: (LiveFileTransfer?) -> Unit = {},
+        secondTransfer: (LiveFileTransfer?) -> Unit = {},
         beforeSecondDownload: () -> Unit = {},
     ) {
         val serverDone = CompletableDeferred<Unit>()
         val server = MeshPeerServer(DeviceTlsContext(firstIdentity, allowUnknownPeer = true)) { connection ->
             runCatching {
                 val remote = StablePeerAuthenticator(firstStore, firstIdentity, firstProfile.groupId).authenticate(connection)
-                MeshFileSyncSession(firstStore, firstIdentity, firstProfile).run(connection, remote)
+                MeshFileSyncSession(firstStore, firstIdentity, firstProfile, onFileTransfer = firstTransfer).run(connection, remote)
             }.onSuccess { serverDone.complete(Unit) }
                 .onFailure(serverDone::completeExceptionally)
         }
@@ -230,6 +273,7 @@ class FileContentSyncTest {
                     val remote = StablePeerAuthenticator(secondStore, secondIdentity, secondProfile.groupId).authenticate(connection)
                     MeshFileSyncSession(secondStore, secondIdentity, secondProfile,
                         onIncomingTransferPlanned = { if (it > 0) beforeSecondDownload() },
+                        onFileTransfer = secondTransfer,
                     ).run(connection, remote)
                 }
             withTimeout(15_000) { serverDone.await() }

@@ -116,7 +116,12 @@ class ChatAttachmentStore(
         }
     }
 
-    suspend fun serve(connection: AuthenticatedPeerConnection, request: FileTransferMessage.AttachmentRequest, onBytes: (Long) -> Unit = {}) {
+    suspend fun serve(
+        connection: AuthenticatedPeerConnection,
+        request: FileTransferMessage.AttachmentRequest,
+        onBytes: (Long) -> Unit = {},
+        onStart: (String) -> Unit = {},
+    ) {
         val profile = store.profile()
         val message = profile?.let { store.chatMessage(it.groupId, request.messageId) }
         val attachment = message?.attachment
@@ -133,6 +138,7 @@ class ChatAttachmentStore(
             connection.send(FileTransferWireCodec.encode(FileTransferMessage.Error("Requested chat attachment is unavailable")))
             return
         }
+        onStart(attachment.fileName)
         connection.send(FileTransferWireCodec.encode(FileTransferMessage.FileStart(attachment.sizeBytes, message.createdAtMillis)))
         Files.newInputStream(source).buffered().use { input ->
             val buffer = ByteArray(CHUNK_SIZE)

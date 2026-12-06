@@ -1,5 +1,12 @@
 package com.syncdroid.app.ui
 
+import kotlinx.coroutines.flow.combine
+import com.syncdroid.shared.sync.FolderTransferEntry
+import com.syncdroid.shared.ui.FileTransferCard
+import com.syncdroid.shared.ui.lastFolderTransferLabel
+import com.syncdroid.shared.ui.FolderLiveTransfers
+import com.syncdroid.shared.ui.FolderTransferHistory
+import com.syncdroid.shared.sync.LiveFileTransfer
 import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.rememberUpdatedState
 import kotlinx.coroutines.CoroutineStart
@@ -41,6 +48,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -149,7 +157,7 @@ import com.syncdroid.app.model.SaveStatus
 import com.syncdroid.app.model.SaveFolder
 import com.syncdroid.app.data.SyncDroidDatabase
 import com.syncdroid.app.data.ActivityEventEntity
-import com.syncdroid.app.data.SyncExceptionEntity
+import com.syncdroid.app.data.SyncExceptionEventEntity
 import com.syncdroid.app.data.ChatMessageEntity
 import com.syncdroid.app.cloud.CloudSyncPolicy
 import com.syncdroid.app.cloud.CloudSyncPolicyStore
@@ -204,7 +212,6 @@ import com.syncdroid.app.sync.ConflictVersionDetails
 import com.syncdroid.app.sync.FolderDeletionPolicy
 import com.syncdroid.app.sync.FolderExceptionRepository
 import com.syncdroid.app.sync.SyncStatusStore
-import com.syncdroid.app.sync.detailedSyncTimestamp
 import com.syncdroid.app.sync.relativeLastSyncLabel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
@@ -384,8 +391,8 @@ fun SyncDroidApp(openFoldersRequest: Int = 0) {
     ) {
         value = activeConflict?.let { conflictResolutions.details(it) }
     }
-    val activeSyncExceptions by remember(database) {
-        database.syncDao().observeAllActiveExceptions()
+    val activeSyncExceptions by remember(folderExceptions) {
+        folderExceptions.observeLocalExceptions()
     }.collectAsState(initial = emptyList())
     val wifiPolicyStore = remember(context) { WifiSyncPolicyStore(context) }
     val discoveryPolicyStore = remember(context) { DiscoveryPolicyStore(context) }
@@ -425,29 +432,29 @@ fun SyncDroidApp(openFoldersRequest: Int = 0) {
                 )
         }
     }
+    val transferringFolders = syncServiceSnapshot.fileTransfers.values.mapNotNullTo(mutableSetOf()) { it.folderId }
     val meshSaves = localFolderViews.map { folder ->
         val rules = SyncFilterRules(
             includes = JSONArray(folder.includePatternsJson).toStringList(),
             excludes = JSONArray(folder.excludePatternsJson).toStringList(),
         )
-        val lastFolderSync = syncStatusStore.lastSuccessfulFolderSyncMillis(folder.folderId)
         val hasConflict = unresolvedConflicts.any { it.folderId == folder.folderId }
         SaveFolder(
             game = folder.displayName,
+            lastFileSyncMillis = folder.lastFileSyncMillis,
             path = folder.localLocation.orEmpty(),
             level = 0,
             updatedOn = when {
                 folder.bindingState == LocalFolderBindingState.PENDING_CONFIGURATION.name -> "Needs a local folder"
                 folder.bindingState == LocalFolderBindingState.DECLINED.name -> "Declined on this device"
-                activeSyncPeerIds.isNotEmpty() -> "Sync in progress"
-                else -> detailedSyncTimestamp(lastFolderSync)
+                else -> lastFolderTransferLabel(folder.lastFileSyncMillis)
             },
             copies = 1,
             status = when {
                 folder.bindingState == LocalFolderBindingState.PENDING_CONFIGURATION.name -> SaveStatus.Configure
                 folder.bindingState == LocalFolderBindingState.DECLINED.name -> SaveStatus.Declined
                 hasConflict -> SaveStatus.Conflict
-                activeSyncPeerIds.isNotEmpty() -> SaveStatus.Syncing
+                folder.folderId in transferringFolders -> SaveStatus.Syncing
                 else -> SaveStatus.Synced
             },
             filterSummary = rules.summary(),
@@ -457,7 +464,10 @@ fun SyncDroidApp(openFoldersRequest: Int = 0) {
             supportsFolderSettings = true,
         )
     }
-    val configuredSaves = legacySaves + meshSaves
+    val configuredSaves = (legacySaves + meshSaves).sortedWith(
+        compareByDescending<SaveFolder> { it.lastFileSyncMillis }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.game }
+            .thenBy { it.meshFolderId },
+    )
     val peerDevices = meshDevices
         .filter { it.deviceId != identity.deviceId && it.trustState == "TRUSTED" }
         .map { device ->
@@ -947,7 +957,7 @@ fun SyncDroidApp(openFoldersRequest: Int = 0) {
                     onRecover = { event ->
                         val recoveredPath = fileHistory.recover(event.eventId)
                         event.folderId?.let { folderId ->
-                            if (database.syncDao().getSyncException(folderId, recoveredPath)?.active == true) {
+                            if (recoveredPath in folderExceptions.locallyActivePaths(folderId)) {
                                 folderExceptions.undo(folderId, recoveredPath)
                             }
                         }
@@ -1076,7 +1086,11 @@ fun SyncDroidApp(openFoldersRequest: Int = 0) {
                             }
                         },
                         onUndoException = { relativePath ->
-                            scope.launch { folderExceptions.undo(folder.meshFolderId, relativePath) }
+                            scope.launch {
+                                runCatching { fileHistory.allowFileSyncAgain(folder.meshFolderId, relativePath, folderExceptions) }
+                                    .onSuccess { SyncServiceController.requestRefresh(context) }
+                                    .onFailure { Toast.makeText(context, it.message ?: "Could not undo the exclusion", Toast.LENGTH_LONG).show() }
+                            }
                         },
                         onBack = { folderSettingsId = null },
                         modifier = Modifier.padding(scaffoldPadding),
@@ -1107,6 +1121,7 @@ fun SyncDroidApp(openFoldersRequest: Int = 0) {
             } else {
                 when (selectedTab) {
                     MainTab.Sync -> SyncScreen(
+                        fileTransfers = syncServiceSnapshot.fileTransfers,
                         statusText = if (activeSyncPeerIds.isNotEmpty()) {
                             "Sync in progress"
                         } else {
@@ -1130,6 +1145,27 @@ fun SyncDroidApp(openFoldersRequest: Int = 0) {
                     )
                     MainTab.Folders -> FoldersScreen(
                         folders = configuredSaves,
+                        activeFolders = transferringFolders,
+                        liveDetails = { folder ->
+                            FolderLiveTransfers(folder.meshFolderId, syncServiceSnapshot.fileTransfers,
+                                meshDevices.associate { it.deviceId to it.displayName })
+                        },
+                        recentDetails = { folder ->
+                            if (folder.supportsFolderSettings) FolderTransferHistory(
+                                folder.meshFolderId, meshDevices.associate { it.deviceId to it.displayName },
+                                observe = { id ->
+                                    combine(database.activityDao().observeTransfers(id), folderExceptions.observeLocalExceptions()) { rows, events ->
+                                        val excluded = events.filter { it.folderId == id }.mapTo(mutableSetOf()) { it.relativePath }
+                                        rows.map { FolderTransferEntry(it.transfer, it.isCurrent && it.transfer.path !in excluded) }
+                                    }
+                                },
+                                removable = folder.path.isNotBlank() && folder.status != SaveStatus.Declined,
+                                remove = {
+                                    fileHistory.removeTransferredCopy(it, folderExceptions)
+                                    SyncServiceController.requestRefresh(context)
+                                },
+                            )
+                        },
                         onAddFolder = ::beginAddFolder,
                         onCreateFolderFor = { beginConfigureFolder(it, createNew = true) },
                         onChooseFolderFor = { beginConfigureFolder(it, createNew = false) },
@@ -1769,7 +1805,7 @@ private fun ChatMessageRow(
             modifier = Modifier.fillMaxWidth(0.84f),
             horizontalAlignment = if (isCurrentDevice) Alignment.End else Alignment.Start,
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                 Text(
                     if (isCurrentDevice) "You" else authorName,
                     style = MaterialTheme.typography.labelMedium,
@@ -1880,7 +1916,8 @@ private fun openChatAttachment(
 private const val MILLIS_PER_DAY = 24L * 60 * 60 * 1_000
 
 @Composable
-private fun SyncScreen(
+internal fun SyncScreen(
+    fileTransfers: Map<String, LiveFileTransfer>,
     statusText: String,
     currentDeviceName: String,
     syncAllowed: Boolean,
@@ -1895,19 +1932,26 @@ private fun SyncScreen(
     onPairDevice: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val liveFolders = fileTransfers.values.mapNotNullTo(mutableSetOf()) { it.folderId }
+    val configured = folders.filter { it.status != SaveStatus.Configure && it.status != SaveStatus.Declined }
+        .sortedByDescending { it.meshFolderId in liveFolders }
+    val configuredIds = configured.mapTo(mutableSetOf()) { it.meshFolderId }
+    val deviceNames = peers.associate { it.deviceId to it.name }
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 22.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
                 Text(statusText, style = MaterialTheme.typography.displaySmall, modifier = Modifier.weight(1f))
-                OutlinedButton(onClick = onSyncNow, enabled = syncAllowed) {
+                Button(onClick = onSyncNow, enabled = syncAllowed && fileTransfers.isEmpty() && peers.none { it.syncing },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                        disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )) {
                     Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(7.dp))
                     Text("Sync now")
@@ -1927,13 +1971,6 @@ private fun SyncScreen(
             }
         }
         item {
-            LocalMesh(
-                currentDevice = currentDeviceName,
-                peers = peers,
-                onCurrentDeviceLongPress = onRenameCurrentDevice,
-            )
-        }
-        item {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 MetricCard(peers.count { it.online }.toString(), "online", Modifier.weight(1f))
                 MetricCard(folders.size.toString(), "folders", Modifier.weight(1f))
@@ -1946,39 +1983,39 @@ private fun SyncScreen(
                 )
             }
         }
-        if (folders.isEmpty()) {
-            item { EmptyStateCard("No folders yet", "Add a folder to start building this mesh.") }
-        } else {
-            item {
-                SectionLabel("ACTIVE FOLDERS")
-                Spacer(Modifier.height(8.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    folders.filter {
-                        it.status != SaveStatus.Configure && it.status != SaveStatus.Declined
-                    }.forEach { folder ->
-                        Surface(
-                            color = MaterialTheme.colorScheme.surface,
-                            shape = RoundedCornerShape(15.dp),
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 15.dp, vertical = 13.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Icon(Icons.Rounded.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                                Spacer(Modifier.width(11.dp))
-                                Column(Modifier.weight(1f)) {
-                                    Text(folder.game, style = MaterialTheme.typography.titleMedium)
-                                    Text(
-                                        folder.updatedOn,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
+        item {
+            LocalMesh(
+                currentDevice = currentDeviceName,
+                peers = peers,
+                onCurrentDeviceLongPress = onRenameCurrentDevice,
+            )
+        }
+        fileTransfers.filterValues { it.folderId !in configuredIds }.forEach { (peerId, transfer) ->
+            item(key = "transfer:$peerId") {
+                FileTransferCard(transfer, deviceNames[peerId] ?: peerId.take(8),
+                    if (transfer.folderId == null) "Chat attachments" else "Shared folder")
+            }
+        }
+        if (configured.isNotEmpty()) {
+            item { SectionLabel("ACTIVE FOLDERS") }
+            items(configured, key = { it.meshFolderId }) { folder ->
+                Surface(color = MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(15.dp)) {
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 15.dp, vertical = 13.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            Spacer(Modifier.width(11.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(folder.game, style = MaterialTheme.typography.titleMedium)
+                                Text(folder.updatedOn, style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
+                        FolderLiveTransfers(folder.meshFolderId, fileTransfers, deviceNames)
                     }
                 }
             }
+        } else if (folders.isEmpty()) {
+            item { EmptyStateCard("No folders yet", "Add a folder to start building this mesh.") }
         }
     }
 }
@@ -1996,7 +2033,11 @@ private fun LocalMeshHeader(syncAllowed: Boolean, wifiGateEnabled: Boolean, curr
         )
         Spacer(Modifier.width(9.dp))
         Column(Modifier.weight(1f)) {
-            Text(if (syncAllowed) "Local mesh online" else "Local mesh paused", style = MaterialTheme.typography.titleLarge)
+            Text(when {
+                !syncAllowed -> "Local mesh paused"
+                peerCount == 0 -> "Waiting for nearby devices"
+                else -> "Local mesh online"
+            }, style = MaterialTheme.typography.titleLarge)
             Text(
                 when {
                     !wifiGateEnabled -> "Local Wi-Fi only"
@@ -2049,8 +2090,11 @@ private fun MetricCard(
 }
 
 @Composable
-private fun FoldersScreen(
+internal fun FoldersScreen(
     folders: List<SaveFolder>,
+    activeFolders: Set<String>,
+    liveDetails: @Composable (SaveFolder) -> Unit,
+    recentDetails: @Composable (SaveFolder) -> Unit,
     onAddFolder: () -> Unit,
     onCreateFolderFor: (SaveFolder) -> Unit = {},
     onChooseFolderFor: (SaveFolder) -> Unit = {},
@@ -2078,15 +2122,17 @@ private fun FoldersScreen(
                 }
             }
             Text(
-                "Tap a card to see its copies and latest progress.",
+                "Expand a folder for recent transfers and settings.",
                 style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.height(8.dp))
         }
-        items(folders, key = { it.meshFolderId }) { save ->
+        items(folders.sortedByDescending { it.meshFolderId in activeFolders }, key = { it.meshFolderId }) { save ->
             SaveCard(
                 save = save,
+                liveDetails = { liveDetails(save) },
+                recentDetails = { recentDetails(save) },
                 expanded = expanded[save.meshFolderId] == true,
                 onToggle = { expanded[save.meshFolderId] = expanded[save.meshFolderId] != true },
                 onCreateNewFolder = { onCreateFolderFor(save) },
@@ -2119,7 +2165,7 @@ private fun FoldersScreen(
 @Composable
 private fun FolderSettingsScreen(
     folder: SaveFolder,
-    exceptions: List<SyncExceptionEntity>,
+    exceptions: List<SyncExceptionEventEntity>,
     onOverwriteOnlyChanged: (Boolean) -> Unit,
     onUndoException: (String) -> Unit,
     onBack: () -> Unit,
@@ -2674,7 +2720,7 @@ private fun DeviceRow(device: PeerDevice) {
                     Text(
                         device.initials,
                         style = MaterialTheme.typography.labelLarge,
-                        color = if (device.online) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (device.online) MaterialTheme.colorScheme.onSecondary else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }

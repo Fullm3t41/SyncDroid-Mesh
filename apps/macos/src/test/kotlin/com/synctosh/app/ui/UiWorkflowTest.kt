@@ -1,5 +1,14 @@
 package com.synctosh.app.ui
 
+import com.synctosh.app.mesh.LocalFolderBindingState
+import com.synctosh.app.mesh.MeshFolder
+import kotlinx.coroutines.flow.flowOf
+import com.syncdroid.shared.ui.FolderTransferHistory
+import com.syncdroid.shared.ui.FolderLiveTransfers
+import com.syncdroid.shared.sync.TransferDirection
+import com.syncdroid.shared.sync.RecentFileTransfer
+import com.syncdroid.shared.sync.FolderTransferEntry
+import com.syncdroid.shared.sync.LiveFileTransfer
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Surface
 import androidx.compose.material3.MaterialTheme
@@ -15,6 +24,7 @@ import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.*
+import androidx.compose.ui.test.v2.runDesktopComposeUiTest
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.text.AnnotatedString
@@ -114,6 +124,30 @@ class UiWorkflowTest {
         runOnIdle { assertTrue(added) }
     }
 
+    @Test fun folderTransferRemainsVisibleWhenCollapsedAndHistoryOpensAboveSettings() = runComposeUiTest {
+        val peers = mapOf("odin" to "Odin2 Mini")
+        val file = LiveFileTransfer("saves/slot-01.sav", TransferDirection.Receiving, 2_097_152, "saves", 16_777_216, 8_388_608)
+        val recent = RecentFileTransfer("saves", "profiles/player-one.sav", "odin", TransferDirection.Receiving, 4096, "hash")
+        val rows = flowOf(listOf(FolderTransferEntry(recent, true)))
+        var removed: RecentFileTransfer? = null
+        val folder = MeshFolder("saves", "group", "Game saves", emptyList(), emptyList(), "odin",
+            LocalFolderBindingState.CONFIGURED, "/Users/test/Game saves")
+        setContent { ReviewSurface {
+            FoldersScreen(listOf(folder), true, CloudSyncPolicy(), {}, {}, {}, {}, { _, _ -> },
+                { emptyList() }, { _, _, _ -> }, { _, _ -> },
+                liveDetails = { FolderLiveTransfers(it.folderId, mapOf("odin" to file), peers) },
+                recentDetails = { FolderTransferHistory(it.folderId, peers, { rows }, true) { value -> removed = value } })
+        } }
+        onNodeWithText("50% ·", substring = true, useUnmergedTree = true).assertIsDisplayed()
+        onNodeWithText("Recent transfers", useUnmergedTree = true).assertDoesNotExist()
+        onNodeWithText("Game saves", useUnmergedTree = true).performClick()
+        onNodeWithText("Received from Odin2 Mini", useUnmergedTree = true).assertIsDisplayed()
+        saveScreenshot("folder-transfers")
+        onNodeWithContentDescription("Remove profiles/player-one.sav from this device").performClick()
+        onNodeWithText("Remove", substring = false).performClick()
+        runOnIdle { assertEquals(recent, removed) }
+    }
+
     @Test fun removingADeviceIsDiscoverableAndRequiresConfirmation() = runComposeUiTest {
         var removed: String? = null
         setContent { ReviewSurface {
@@ -172,6 +206,82 @@ class UiWorkflowTest {
         saveScreenshot("mesh-large-text")
     }
 
+    @Test fun wideSyncScreenKeepsEqualMapAndFolderColumnsAndActionsOnTheRight() =
+        runDesktopComposeUiTest(width = 1140, height = 720) {
+            var active by mutableStateOf(false)
+            val folder = MeshFolder("saves", "group", "Game saves", emptyList(), emptyList(), "odin",
+                LocalFolderBindingState.CONFIGURED, "/Users/demo/Game saves", 1_796_561_680_000L)
+            val screenshots = folder.copy(folderId = "pictures", displayName = "Screenshots",
+                localPath = "/Users/demo/Screenshots", lastFileSyncMillis = 1_796_553_600_000L)
+            val file = LiveFileTransfer("profiles/slot-03.sav", TransferDirection.Receiving,
+                2_621_440L, "saves", 160_000_000L, 67_200_000L)
+            setContent { ReviewSurface(ThemeMode.Dark, width = 1140, height = 720) {
+                SyncScreen("MacBook Air",
+                    listOf(MeshPeer("odin", "Odin2 Mini", true, syncing = active, syncProgress = if (active) 0.42f else null),
+                        MeshPeer("spare", "Windows PC", true), MeshPeer("fold", "Fold 5", false),
+                        MeshPeer("tablet", "Tablet", false)),
+                    listOf(screenshots, folder), "My mesh", "Files are up to date", false, true, {}, {}, {}, {}, {},
+                    fileTransfers = if (active) mapOf("odin" to file) else emptyMap())
+            } }
+            val viewport = onNodeWithTag("viewport").fetchSemanticsNode().boundsInRoot
+            val sync = onNodeWithText("Sync now")
+            val close = onNodeWithText("Close to menu bar")
+            val syncBounds = sync.fetchSemanticsNode().boundsInRoot
+            val closeBounds = close.fetchSemanticsNode().boundsInRoot
+            assertTrue(syncBounds.left > viewport.center.x && closeBounds.right > viewport.right - 50)
+            sync.assertIsEnabled()
+            saveScreenshot("sync-layout-idle")
+            runOnIdle { active = true }
+            sync.assertIsNotEnabled()
+            close.assertIsEnabled()
+            assertEquals(syncBounds, sync.fetchSemanticsNode().boundsInRoot)
+            assertEquals(closeBounds, close.fetchSemanticsNode().boundsInRoot)
+            val map = onNodeWithTag("sync-device-web").fetchSemanticsNode().boundsInRoot
+            val folders = onNodeWithTag("sync-active-folders").fetchSemanticsNode().boundsInRoot
+            assertTrue(map.right < folders.left)
+            assertEquals(map.top, folders.top)
+            assertTrue(kotlin.math.abs(map.width - folders.width) <= 1f)
+            onNodeWithText("profiles/slot-03.sav").assertIsDisplayed()
+            onNodeWithText("42% ·", substring = true).assertIsDisplayed()
+            saveScreenshot("sync-layout-active")
+        }
+
+    @Test fun syncControlsStayInPlaceAndActiveFolderStaysVisibleDuringTransfer() = runComposeUiTest {
+        var transfers by mutableStateOf(emptyMap<String, LiveFileTransfer>())
+        val folder = MeshFolder("saves", "group", "Game saves", emptyList(), emptyList(), "odin",
+            LocalFolderBindingState.CONFIGURED, "/saves")
+        setContent { ReviewSurface(width = 800) {
+            SyncScreen("Desktop", listOf(MeshPeer("odin", "Odin", true)), listOf(folder), "My mesh",
+                "Ready to sync", false, true, {}, {}, {}, {}, {}, fileTransfers = transfers)
+        } }
+        val sync = onNodeWithText("Sync now")
+        val close = onNodeWithText("Close to menu bar")
+        fun actionBounds() = listOf(sync, close).map { it.fetchSemanticsNode().boundsInRoot }
+        val idleBounds = actionBounds()
+        sync.assertIsEnabled()
+        runOnIdle { transfers = mapOf("odin" to LiveFileTransfer("nested/slot.sav", TransferDirection.Receiving,
+            2_097_152L, "saves", 100L, 50L)) }
+        sync.assertIsNotEnabled()
+        close.assertIsEnabled()
+        assertEquals(idleBounds, actionBounds())
+        val screen = onNode(hasScrollToIndexAction())
+        screen.performScrollToNode(hasText("Game saves"))
+        onNodeWithText("Game saves").assertIsDisplayed()
+        // The folder section must follow the device diagram in the same scrolling column.
+        val device = onNodeWithText("Desktop").fetchSemanticsNode().boundsInRoot
+        val heading = onNodeWithText("ACTIVE FOLDERS").fetchSemanticsNode().boundsInRoot
+        assertTrue(heading.top >= device.bottom)
+        screen.performScrollToNode(hasText("50%", substring = true))
+        onNodeWithText("nested/slot.sav").assertIsDisplayed()
+        onNodeWithText("50%", substring = true).assertIsDisplayed()
+        runOnIdle { transfers = emptyMap() }
+        screen.performScrollToNode(hasText("Game saves"))
+        onNodeWithText("Game saves").assertIsDisplayed()
+        screen.performScrollToIndex(0)
+        sync.assertIsEnabled()
+        assertEquals(idleBounds, actionBounds())
+    }
+
     @Test fun syncActionsFitANarrowWindowWithLargeText() = runComposeUiTest {
         setContent { ReviewSurface(width = 420, fontScale = 1.5f) {
             SyncScreen("My computer", emptyList(), emptyList(), "Family mesh",
@@ -223,10 +333,10 @@ class UiWorkflowTest {
 }
 
 @Composable
-private fun ReviewSurface(mode: ThemeMode = ThemeMode.Light, width: Int = 980, fontScale: Float = 1f, content: @Composable () -> Unit) {
+private fun ReviewSurface(mode: ThemeMode = ThemeMode.Light, width: Int = 980, fontScale: Float = 1f, height: Int = 720, content: @Composable () -> Unit) {
     SyncToshTheme(mode) {
         CompositionLocalProvider(LocalDensity provides Density(1f, fontScale)) {
-            Surface(Modifier.size(width.dp, 720.dp).clipToBounds().testTag("viewport"), color = MaterialTheme.colorScheme.background) { content() }
+            Surface(Modifier.size(width.dp, height.dp).clipToBounds().testTag("viewport"), color = MaterialTheme.colorScheme.background) { content() }
         }
     }
 }

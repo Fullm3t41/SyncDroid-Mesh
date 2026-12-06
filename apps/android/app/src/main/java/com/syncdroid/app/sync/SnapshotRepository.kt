@@ -91,9 +91,9 @@ class SnapshotRepository(
         val localActiveExceptions = exceptionRepository.locallyActivePaths(folderId, originDeviceId)
         val awaitingRemoteResolution = syncDao.pathsAwaitingRemoteResolution(folderId).toSet()
         val previousSnapshot = syncDao.latestSnapshot(folderId)
-        val previousFiles = existingFileVersions(folderId, previousSnapshot)
-            .associateBy(FileVersionEntity::relativePath)
         val existingLocalIndex = syncDao.folderIndexState(folderId, originDeviceId)
+        val previousFiles = existingFileVersions(folderId, previousSnapshot, existingLocalIndex != null)
+            .associateBy(FileVersionEntity::relativePath)
         val localIndex = existingLocalIndex ?: FolderIndexStateEntity(
             folderId = folderId,
             deviceId = originDeviceId,
@@ -309,9 +309,10 @@ class SnapshotRepository(
     private suspend fun existingFileVersions(
         folderId: String,
         previousSnapshot: SnapshotEntity?,
+        hasVersionedIndex: Boolean,
     ): List<FileVersionEntity> {
         val current = syncDao.fileVersions(folderId)
-        if (current.isNotEmpty() || previousSnapshot == null) return current
+        if (hasVersionedIndex || current.isNotEmpty() || previousSnapshot == null) return current
         val legacyVector = VersionVector.fromJson(previousSnapshot.versionVectorJson)
         return syncDao.filesForSnapshot(previousSnapshot.snapshotId).map { file ->
             FileVersionEntity(

@@ -1,5 +1,7 @@
 package com.synctosh.app.ui
 
+import com.syncdroid.shared.ui.FolderLiveTransfers
+import com.syncdroid.shared.ui.FolderTransferHistory
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -67,6 +69,7 @@ fun SyncToshApp(
     onInstallUpdate: (Path) -> Unit,
 ) {
     val meshState by runtime.state.collectAsState()
+    val fileTransfers by runtime.fileTransfers.collectAsState()
     val updateState by updateService.state.collectAsState()
     val offlineSeedState by updateService.seedState.collectAsState()
     val scope = rememberCoroutineScope()
@@ -223,6 +226,7 @@ fun SyncToshApp(
                                 folders = meshState.folders,
                                 meshName = meshState.profile?.groupName,
                                 runtimeStatus = meshState.status,
+                                fileTransfers = fileTransfers,
                                 busy = meshState.busy,
                                 backgroundServiceEnabled = !noBackgroundService,
                                 onSyncNow = runtime::syncNow,
@@ -232,6 +236,15 @@ fun SyncToshApp(
                                 onJoinMesh = { runtime.dismissError(); showJoinMesh = true },
                             )
                             MainSection.Folders -> FoldersScreen(
+                                activeFolders = fileTransfers.values.mapNotNullTo(mutableSetOf()) { it.folderId },
+                                liveDetails = { folder ->
+                                    FolderLiveTransfers(folder.folderId, fileTransfers, meshState.peers.associate { it.deviceId to it.name })
+                                },
+                                recentDetails = { folder ->
+                                    FolderTransferHistory(folder.folderId, meshState.peers.associate { it.deviceId to it.name },
+                                        runtime::recentTransfers, removable = folder.localPath != null,
+                                        remove = runtime::removeTransferredCopy)
+                                },
                                 folders = meshState.folders,
                                 hasMesh = meshState.profile != null,
                                 loadManagedFiles = runtime::filesForManagement,

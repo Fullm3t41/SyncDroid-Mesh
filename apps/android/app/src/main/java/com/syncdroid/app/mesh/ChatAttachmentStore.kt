@@ -137,6 +137,7 @@ class ChatAttachmentStore(
         groupId: String,
         request: FileTransferMessage.AttachmentRequest,
         onBytes: (Long) -> Unit = {},
+        onStart: (String) -> Unit = {},
     ) {
         val message = database.chatDao().getMessage(groupId, request.messageId)?.toDomain()
         val attachment = message?.attachment
@@ -150,6 +151,7 @@ class ChatAttachmentStore(
             connection.send(FileTransferWireCodec.encode(FileTransferMessage.Error("Requested chat attachment is unavailable")))
             return
         }
+        onStart(attachment.fileName)
         connection.send(FileTransferWireCodec.encode(FileTransferMessage.FileStart(attachment.sizeBytes, message.createdAtMillis)))
         FileInputStream(source).buffered().use { input ->
             val buffer = ByteArray(CHUNK_SIZE)

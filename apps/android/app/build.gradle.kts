@@ -16,8 +16,8 @@ android {
         applicationId = "com.syncdroid.app"
         minSdk = 29
         targetSdk = 36
-        versionCode = 23
-        versionName = "1.2.16"
+        versionCode = 28
+        versionName = "1.2.21"
 
         manifestPlaceholders["appAuthRedirectScheme"] = "com.syncdroid.app"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -69,6 +69,7 @@ room {
 }
 
 kotlin {
+    sourceSets.getByName("main").kotlin.srcDir("../../../shared/mesh-ui/src/main/kotlin")
     compilerOptions {
         jvmTarget.set(JvmTarget.JVM_17)
     }

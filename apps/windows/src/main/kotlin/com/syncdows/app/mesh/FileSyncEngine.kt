@@ -98,10 +98,11 @@ class FileSyncEngine(
         store.recordSyncException(folderId, path, active = false, signer = identity)
     }
 
-    fun deleteFromThisDevice(folderId: String, relativePath: String) {
+    fun deleteFromThisDevice(folderId: String, relativePath: String, expectedHash: String? = null) {
         val root = requireNotNull(configuredRoot(folderId))
         val file = requireNotNull(store.fileVersion(folderId, normalizedRelativePath(relativePath)))
         require(!file.deleted && Files.isRegularFile(root.resolve(file.relativePath))) { "This file is not on this device" }
+        require(expectedHash == null || expectedHash == file.contentSha256) { "This file has changed since the transfer" }
         val wasExcluded = store.localActiveSyncException(folderId, file.relativePath, identity.deviceId)
         store.recordSyncException(folderId, file.relativePath, active = true, signer = identity)
         try { history.deleteWithRecovery(root, file, identity.deviceId) }
