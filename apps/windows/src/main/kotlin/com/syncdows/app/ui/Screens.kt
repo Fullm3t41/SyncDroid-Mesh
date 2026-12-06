@@ -2,6 +2,7 @@ package com.syncdows.app.ui
 
 import androidx.compose.foundation.background
 import com.syncdroid.shared.sync.LiveFileTransfer
+import com.syncdroid.shared.ui.DesktopSyncHeader
 import com.syncdroid.shared.ui.FolderLiveTransfers
 import com.syncdroid.shared.ui.FileTransferCard
 import com.syncdroid.shared.ui.lastFolderTransferLabel
@@ -85,6 +86,7 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
@@ -154,69 +156,36 @@ fun SyncScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             item {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(if (meshName == null) runtimeStatus else "Sync", style = MaterialTheme.typography.displaySmall)
-                    Text(
-                        meshName?.let { "Connected to $it." } ?: "Start a new mesh for your devices, or join one using a pairing code.",
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (meshName == null) {
-                            Button(onClick = onStartMesh) { Text("Start a mesh") }
-                            OutlinedButton(onClick = onJoinMesh) { Text("Join with code") }
-                        } else {
-                            Button(
-                                onClick = onSyncNow,
-                                enabled = !syncing,
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant,
-                                    disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                ),
-                            ) {
-                                Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(17.dp))
-                                Spacer(Modifier.width(7.dp))
-                                Text("Sync now")
-                            }
-                            Button(
-                                onClick = onCloseToNotificationBar,
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = MaterialTheme.colorScheme.errorContainer,
-                                    contentColor = MaterialTheme.colorScheme.error,
-                                ),
-                            ) {
-                                Icon(Icons.Rounded.Computer, contentDescription = null, modifier = Modifier.size(17.dp))
-                                Spacer(Modifier.width(7.dp))
-                                Text(if (backgroundServiceEnabled) "Close to system tray" else "Close SyncDows")
-                            }
-                        }
-                    }
-                    if (meshName != null) {
-                        Text(if (fileTransfers.isEmpty()) runtimeStatus else "Sync in progress",
-                            style = MaterialTheme.typography.titleLarge)
-                    }
-                }
+                DesktopSyncHeader(
+                    wide = wide,
+                    meshName = meshName,
+                    status = if (fileTransfers.isEmpty()) runtimeStatus else "Sync in progress",
+                    syncing = syncing,
+                    closeLabel = if (backgroundServiceEnabled) "Close to system tray" else "Close SyncDows",
+                    onSyncNow = onSyncNow,
+                    onClose = onCloseToNotificationBar,
+                    onStartMesh = onStartMesh,
+                    onJoinMesh = onJoinMesh,
+                )
             }
             if (wide) {
                 item {
                     Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.Top) {
-                        Column(Modifier.weight(1.25f), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                            MeshStatusCard(meshName, peers)
-                            LocalMeshView(currentDevice = deviceName, peers = peers, onRenameCurrentDevice = onRenameDevice)
-                        }
-                        Column(Modifier.weight(0.9f), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                            ActiveFoldersSummary(folders, fileTransfers, deviceNames)
-                            SyncMetrics(peers, folders)
-                        }
+                        Column(Modifier.weight(1f)) { MeshStatusCard(meshName, peers) }
+                        Column(Modifier.weight(1f)) { SyncMetrics(peers, folders) }
+                    }
+                }
+                item {
+                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.Top) {
+                        LocalMeshView(deviceName, peers, onRenameDevice, Modifier.weight(1f).testTag("sync-device-web"))
+                        ActiveFoldersSummary(folders, fileTransfers, deviceNames, Modifier.weight(1f).testTag("sync-active-folders"))
                     }
                 }
             } else {
-                item { ActiveFoldersSummary(folders, fileTransfers, deviceNames) }
                 item { MeshStatusCard(meshName, peers) }
-                item { LocalMeshView(currentDevice = deviceName, peers = peers, onRenameCurrentDevice = onRenameDevice) }
                 item { SyncMetrics(peers, folders) }
+                item { LocalMeshView(deviceName, peers, onRenameDevice) }
+                item { ActiveFoldersSummary(folders, fileTransfers, deviceNames) }
             }
         }
     }
@@ -271,8 +240,9 @@ private fun ActiveFoldersSummary(
     folders: List<MeshFolder>,
     transfers: Map<String, LiveFileTransfer>,
     deviceNames: Map<String, String>,
+    modifier: Modifier = Modifier,
 ) {
-    Column(Modifier.fillMaxWidth()) {
+    Column(modifier.fillMaxWidth()) {
         SectionLabel("ACTIVE FOLDERS")
         Spacer(Modifier.height(8.dp))
         val configured = folders.filter { it.bindingState == LocalFolderBindingState.CONFIGURED }

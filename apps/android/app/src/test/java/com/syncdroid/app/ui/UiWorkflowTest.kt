@@ -37,6 +37,7 @@ import com.syncdroid.app.ui.theme.SyncDroidTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Rule
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.junit.rules.TemporaryFolder
@@ -127,6 +128,45 @@ class UiWorkflowTest {
             }
         }
         saveScreenshot("mesh-large-text")
+    }
+
+    @Test
+    @Config(qualifiers = "w850dp-h1080dp")
+    fun syncScreenPreviewKeepsFoldersBelowTheMeshAndTheActionOnTheRight() {
+        var active by mutableStateOf(false)
+        val folder = SaveFolder("Game saves", "/storage/Game saves", 0, "Last file sync 12/6/26, 10:48 PM",
+            2, SaveStatus.Synced, meshFolderId = "saves")
+        val screenshots = folder.copy(game = "Screenshots", path = "/storage/Screenshots", meshFolderId = "pictures",
+            updatedOn = "Last file sync 12/6/26, 9:05 PM", lastFileSyncMillis = 1_796_553_600_000L)
+        val file = LiveFileTransfer("profiles/slot-03.sav", TransferDirection.Sending,
+            2_621_440L, "saves", 160_000_000L, 67_200_000L)
+        compose.setContent {
+            SyncDroidTheme(darkTheme = true) { Surface {
+                SyncScreen(
+                    fileTransfers = if (active) mapOf("mac" to file) else emptyMap(),
+                    statusText = if (active) "Sync in progress" else "Files are up to date",
+                    currentDeviceName = "Odin2 Mini", syncAllowed = true, wifiGateEnabled = true, currentSsid = "Home Wi-Fi",
+                    peers = listOf(PeerDevice("mac", "MacBook Air", "", true, "MA", syncing = active,
+                        syncProgress = if (active) 0.42f else null), PeerDevice("pc", "Windows PC", "", true, "WP"),
+                        PeerDevice("fold", "Fold 5", "", false, "F5"), PeerDevice("tablet", "Tablet", "", false, "T")),
+                    folders = listOf(folder, screenshots), reviewCount = 0, onReviewConflicts = {}, onRenameCurrentDevice = {},
+                    onSyncNow = {}, onPairDevice = {},
+                )
+            } }
+        }
+        val sync = compose.onNodeWithText("Sync now")
+        val bounds = sync.getUnclippedBoundsInRoot()
+        assertTrue(bounds.left > compose.onRoot().getUnclippedBoundsInRoot().right / 2)
+        sync.assertIsEnabled()
+        saveScreenshot("sync-layout-idle")
+        compose.runOnIdle { active = true }
+        sync.assertIsNotEnabled()
+        assertEquals(bounds, sync.getUnclippedBoundsInRoot())
+        val device = compose.onNodeWithText("Odin2 Mini").getUnclippedBoundsInRoot()
+        assertTrue(compose.onNodeWithText("ACTIVE FOLDERS").getUnclippedBoundsInRoot().top >= device.bottom)
+        compose.onNodeWithText("profiles/slot-03.sav").assertIsDisplayed()
+        compose.onNodeWithText("42% ·", substring = true).assertIsDisplayed()
+        saveScreenshot("sync-layout-active")
     }
 
     @Test fun folderArrowShowsPeerAndConfirmsLocalRemoval() {

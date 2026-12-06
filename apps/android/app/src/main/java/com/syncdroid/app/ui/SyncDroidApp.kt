@@ -1916,7 +1916,7 @@ private fun openChatAttachment(
 private const val MILLIS_PER_DAY = 24L * 60 * 60 * 1_000
 
 @Composable
-private fun SyncScreen(
+internal fun SyncScreen(
     fileTransfers: Map<String, LiveFileTransfer>,
     statusText: String,
     currentDeviceName: String,
@@ -1943,19 +1943,52 @@ private fun SyncScreen(
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         item {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                itemVerticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(statusText, style = MaterialTheme.typography.displaySmall)
-                OutlinedButton(onClick = onSyncNow, enabled = syncAllowed) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
+                Text(statusText, style = MaterialTheme.typography.displaySmall, modifier = Modifier.weight(1f))
+                Button(onClick = onSyncNow, enabled = syncAllowed && fileTransfers.isEmpty() && peers.none { it.syncing },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                        disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )) {
                     Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(7.dp))
                     Text("Sync now")
                 }
             }
+        }
+        item { LocalMeshHeader(syncAllowed, wifiGateEnabled, currentSsid, peers.count { it.online }) }
+        if (peers.isEmpty()) {
+            item {
+                Surface(color = MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(20.dp)) {
+                    Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("Connect another device", style = MaterialTheme.typography.titleMedium)
+                        Text("Open SyncDroid-Mesh, SyncTosh or SyncDows on your other device, then pair them using a six-digit code.")
+                        Button(onClick = onPairDevice) { Text("Pair a device") }
+                    }
+                }
+            }
+        }
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                MetricCard(peers.count { it.online }.toString(), "online", Modifier.weight(1f))
+                MetricCard(folders.size.toString(), "folders", Modifier.weight(1f))
+                MetricCard(
+                    reviewCount.toString(),
+                    "needs review",
+                    Modifier.weight(1f),
+                    alert = reviewCount > 0,
+                    onClick = onReviewConflicts.takeIf { reviewCount > 0 },
+                )
+            }
+        }
+        item {
+            LocalMesh(
+                currentDevice = currentDeviceName,
+                peers = peers,
+                onCurrentDeviceLongPress = onRenameCurrentDevice,
+            )
         }
         fileTransfers.filterValues { it.folderId !in configuredIds }.forEach { (peerId, transfer) ->
             item(key = "transfer:$peerId") {
@@ -1983,38 +2016,6 @@ private fun SyncScreen(
             }
         } else if (folders.isEmpty()) {
             item { EmptyStateCard("No folders yet", "Add a folder to start building this mesh.") }
-        }
-        item { LocalMeshHeader(syncAllowed, wifiGateEnabled, currentSsid, peers.count { it.online }) }
-        if (peers.isEmpty()) {
-            item {
-                Surface(color = MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(20.dp)) {
-                    Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("Connect another device", style = MaterialTheme.typography.titleMedium)
-                        Text("Open SyncDroid-Mesh, SyncTosh or SyncDows on your other device, then pair them using a six-digit code.")
-                        Button(onClick = onPairDevice) { Text("Pair a device") }
-                    }
-                }
-            }
-        }
-        item {
-            LocalMesh(
-                currentDevice = currentDeviceName,
-                peers = peers,
-                onCurrentDeviceLongPress = onRenameCurrentDevice,
-            )
-        }
-        item {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                MetricCard(peers.count { it.online }.toString(), "online", Modifier.weight(1f))
-                MetricCard(folders.size.toString(), "folders", Modifier.weight(1f))
-                MetricCard(
-                    reviewCount.toString(),
-                    "needs review",
-                    Modifier.weight(1f),
-                    alert = reviewCount > 0,
-                    onClick = onReviewConflicts.takeIf { reviewCount > 0 },
-                )
-            }
         }
     }
 }
