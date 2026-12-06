@@ -50,11 +50,6 @@ internal fun runSyncToshUi(args: Array<String>) {
                 updateCache = updateService,
             )
         }
-        LaunchedEffect(meshRuntime, workerEndpoint) {
-            if (workerEndpoint != null) withContext(Dispatchers.IO) {
-                meshRuntime.menuTransferLines().collect { lines -> workerEndpoint.send(WorkerCommand.UI_TRANSFERS, lines) }
-            }
-        }
         val stopped = remember { AtomicBoolean(false) }
         val uiScope = rememberCoroutineScope()
         LaunchedEffect(updateService) { updateService.runDailyChecks() }

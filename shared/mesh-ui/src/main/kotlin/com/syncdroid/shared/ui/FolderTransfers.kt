@@ -49,7 +49,7 @@ internal fun FolderLiveTransfers(folderId: String, active: Map<String, LiveFileT
                 Text(file.path, style = MaterialTheme.typography.titleSmall)
                 Text(file.detail(devices[peerId] ?: peerId.take(8)), style = MaterialTheme.typography.bodySmall)
                 file.totalBytes?.let { total ->
-                    val fraction = requireNotNull(file.fraction)
+                    val fraction = if (total == 0L) 1f else (file.completedBytes.toDouble() / total).toFloat().coerceIn(0f, 1f)
                     LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth(),
                         color = MaterialTheme.colorScheme.secondary,
                         trackColor = MaterialTheme.colorScheme.secondary.copy(alpha = 0.2f))

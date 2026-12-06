@@ -1,5 +1,5 @@
 package com.synctosh.app.platform
 
 object UpdateConfig {
-    const val CURRENT_VERSION = "1.2.18"
+    const val CURRENT_VERSION = "1.2.19"
 }

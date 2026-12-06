@@ -90,18 +90,6 @@ class MeshRuntime(
     val state: StateFlow<MeshRuntimeState> = mutableState.asStateFlow()
     private val mutableFileTransfers = MutableStateFlow<Map<String, LiveFileTransfer>>(emptyMap())
     val fileTransfers = mutableFileTransfers.asStateFlow()
-
-    fun menuTransferLines() = combine(
-        fileTransfers,
-        state.map { it.folders to it.peers }.distinctUntilChanged(),
-    ) { files, (folders, peers) ->
-        files.flatMap { (id, file) ->
-            val peerName = peers.firstOrNull { it.deviceId == id }?.name ?: id.take(8)
-            val folderName = folders.firstOrNull { it.folderId == file.folderId }?.displayName
-            file.notice(peerName, folderName).lines()
-        }
-    }.distinctUntilChanged()
-
     private var pairingServer: MeshPeerServer? = null
     private var meshServer: MeshPeerServer? = null
     private var meshLanDiscovery: MeshLanDiscovery? = null
