@@ -6,7 +6,11 @@ import com.syncdroid.shared.sync.FileTransferMonitor
 import com.syncdroid.shared.sync.LiveFileTransfer
 import com.syncdroid.shared.sync.TransferDirection
 import com.syncdroid.shared.protocol.FileTransferMessage
+import com.syncdroid.shared.protocol.LOCAL_PEER_CAPABILITIES
 import com.syncdroid.shared.protocol.MESH_SESSION_BUSY_REASON
+import com.syncdroid.shared.protocol.PEER_CAPABILITY_KEEP_ALIVE
+import com.syncdroid.shared.protocol.capabilities
+import com.syncdroid.shared.protocol.stablePeerProofNonce
 import com.syncdroid.shared.protocol.MeshSessionMessage
 import com.syncdroid.shared.protocol.SessionFolderKey
 import com.syncdroid.shared.cloud.FolderKeyMaterial
@@ -29,11 +33,14 @@ class StablePeerAuthenticator(
     private val store: MeshStore,
     private val identity: WindowsDeviceIdentity,
     private val groupId: String,
+    /** What to announce to the peer. Tests pass none to stand in for a version that predates them. */
+    private val capabilities: Set<String> = LOCAL_PEER_CAPABILITIES,
 ) {
     suspend fun authenticate(connection: AuthenticatedPeerConnection): String {
         connection.send(StablePeerProofCodec.encode(createProof()))
         val remote = StablePeerProofCodec.decode(connection.receive())
         require(remote.groupId == groupId && remote.isValid()) { "Peer identity proof is invalid" }
+        connection.peerSupportsKeepAlive = PEER_CAPABILITY_KEEP_ALIVE in remote.capabilities
         val tlsKey = Base64.getEncoder().encodeToString(connection.peerTlsIdentity.publicKeySpki)
         require(remote.tlsPublicKeyBase64 == tlsKey) { "Peer proof is not bound to this TLS connection" }
         val member = store.devices(groupId).firstOrNull { it.deviceId == remote.deviceId }
@@ -54,7 +61,10 @@ class StablePeerAuthenticator(
             identity.deviceId,
             publicKey,
             publicKey,
-            ByteArray(32).also(SecureRandom()::nextBytes).let { Base64.getEncoder().encodeToString(it) },
+            stablePeerProofNonce(
+                ByteArray(32).also(SecureRandom()::nextBytes).let { Base64.getEncoder().encodeToString(it) },
+                capabilities,
+            ),
             "",
         )
         return unsigned.copy(signatureBase64 = Base64.getEncoder().encodeToString(identity.sign(unsigned.payload())))
@@ -86,6 +96,11 @@ class MeshFileSyncSession(
     private val onIncomingTransferPlanned: (Long) -> Unit = {},
     private val onIncomingBytesTransferred: (Long) -> Unit = {},
     onFileTransfer: (LiveFileTransfer?) -> Unit = {},
+    /**
+     * Called once the peer has answered the opening message, which is the first sign it has taken
+     * this session rather than declining it as busy or leaving it queued behind another device.
+     */
+    private val onPeerAnswered: () -> Unit = {},
 ) {
     private val fileTransfer = FileTransferMonitor(onChange = onFileTransfer)
 
@@ -104,7 +119,7 @@ class MeshFileSyncSession(
     }
 
     suspend fun runFiles(connection: AuthenticatedPeerConnection, remoteDeviceId: String): MeshFileSyncResult =
-        fileTransfer.duringSession { exchangeFiles(connection, remoteDeviceId) }
+        connection.keepingAlive { fileTransfer.duringSession { exchangeFiles(connection, remoteDeviceId) } }
 
     private suspend fun exchangeFiles(connection: AuthenticatedPeerConnection, remoteDeviceId: String): MeshFileSyncResult {
         history.cleanupExpired()
@@ -112,6 +127,7 @@ class MeshFileSyncSession(
         val metadataCountBefore = store.exportBundle().replicatedItemCount()
         connection.send(MeshSessionCodec.encode(MeshSessionMessage.Metadata(MeshWireCodec.encode(store.exportBundle()))))
         val remoteMetadata = connection.receiveSession<MeshSessionMessage.Metadata>()
+        onPeerAnswered()
         store.importBundle(MeshWireCodec.decode(remoteMetadata.bundle))
         exchangeFolderKeys(connection)
         val chatMessages = store.chatMessages(profile.groupId)

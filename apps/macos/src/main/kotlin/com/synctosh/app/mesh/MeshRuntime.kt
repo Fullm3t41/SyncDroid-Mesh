@@ -1,8 +1,11 @@
 package com.synctosh.app.mesh
 
+import com.syncdroid.shared.diagnostics.SyncLog
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.distinctUntilChangedBy
+import kotlinx.coroutines.flow.Flow
 import com.syncdroid.shared.sync.FolderTransferEntry
 import com.syncdroid.shared.sync.RecentFileTransfer
 import kotlinx.coroutines.flow.update
@@ -97,7 +100,21 @@ class MeshRuntime(
     private var meshPort: Int? = null
     private val activeSessions = ConcurrentHashMap.newKeySet<String>()
     private val sessionProgress = ConcurrentHashMap<String, Float>()
+
+    /**
+     * Peers whose session is under way: the peer has answered and files are being compared or moved.
+     * [activeSessions] also holds sessions that are only open, which the peer may still decline as
+     * busy; showing those as syncing made the peer's ring and the Sync now button flash.
+     */
+    private val syncingPeers = ConcurrentHashMap.newKeySet<String>()
     private val automaticallyContactedPeers = ConcurrentHashMap.newKeySet<String>()
+
+    /** How often in a row an automatic connection to a peer has failed, and what was last shown for it. */
+    private val connectionBackoff = ConnectionBackoff()
+    private val reportedFailures = ConcurrentHashMap<String, String>()
+
+    /** When each online peer was last heard from. Kept here so an announcement costs no database write. */
+    private val lastHeardAtMillis = ConcurrentHashMap<String, Long>()
     private val lastSessionAtMillis = ConcurrentHashMap<String, Long>()
     private val retiredPeerServers = ConcurrentHashMap.newKeySet<MeshPeerServer>()
     private val connectionJobs = ConcurrentHashMap<String, Job>()
@@ -124,16 +141,47 @@ class MeshRuntime(
         store.profile()?.let(::startMeshNetworking)
         scope.launch { setDiscoveryActive(initiallyForeground) }
         scope.launch {
-            combine(bonjour.peers, lanMeshPeers, bonjour.pairingOffers, lanDiscovery.offers) { peers, fallback, _, _ ->
-                mergeDiscoveredPeers(fallback, peers)
+            combine(bonjour.peers, lanMeshPeers) { peers, fallback ->
+                mergeDiscoveredPeers(fallback, peers).also { merged ->
+                    merged.forEach { (deviceId, peer) -> lastHeardAtMillis[deviceId] = peer.lastSeenAtMillis }
+                }
             }
+                // Every announcement carries a new "last seen" time, and with a few devices online
+                // several arrive each second. Reacting to each one reloaded the whole screen from the
+                // database, looked up the Wi-Fi name and cleared any error on show, and could keep
+                // restarting the settle delay below so that the peers were never dialled.
+                .whenPeersComeOrGo()
                 .collectLatest { peers ->
-                    refresh(mutableState.value.status)
+                    // A device that has just appeared or moved is worth trying straight away.
+                    connectionBackoff.clear()
+                    refreshPeers(peers)
                     if (!discoveryActive) return@collectLatest
                     delay(ROUTING_SETTLE_MILLIS)
                     val profile = store.profile() ?: return@collectLatest
                     connectToAvailablePeers(profile, peers.values, initiatorOrdering = true)
                 }
+        }
+        scope.launch {
+            // A peer that could not be reached, or was busy, is tried again here.
+            while (isActive) {
+                delay(CONNECTION_RETRY_MILLIS)
+                if (!discoveryActive) continue
+                val peers = discoveredPeers()
+                if (peers.isEmpty()) continue
+                val profile = store.profile() ?: continue
+                connectToAvailablePeers(profile, peers.values, initiatorOrdering = true)
+            }
+        }
+        scope.launch {
+            // Folders, chat and history change while a sync or cloud run is under way, and once more
+            // as it ends. Nothing needs reloading while this device is idle.
+            var wasWorking = false
+            while (isActive) {
+                delay(LIVE_REFRESH_MILLIS)
+                val working = activeSessions.isNotEmpty() || syncMutex.isLocked
+                if (working || wasWorking) runCatching { refreshSyncedData() }
+                wasWorking = working
+            }
         }
         scope.launch {
             while (isActive) {
@@ -352,10 +400,15 @@ class MeshRuntime(
     fun syncNow() = scope.launch {
         val profile = store.profile() ?: return@launch
         updateBusy("Looking for trusted devices…")
+        // Asking again by hand is a reason to be told again about a device that is still failing.
+        reportedFailures.clear()
         runCatching { cloud.sync(CloudSyncTrigger.MANUAL) }.onFailure(::report)
         val discovered = discoveredPeers()
         connectToAvailablePeers(profile, discovered.values, initiatorOrdering = false)
         if (discovered.isEmpty()) refresh("No trusted devices are currently online")
+        // From here each device's own ring shows whether it is syncing. A device that is busy or
+        // out of reach starts no session, so nothing else would ever clear this.
+        else mutableState.update { it.copy(busy = false) }
     }
 
     fun syncCloudNow() = scope.launch {
@@ -615,22 +668,7 @@ class MeshRuntime(
     private fun refresh(status: String) {
         val profile = store.profile()
         val discovered = discoveredPeers()
-        val peers = profile?.let { mesh ->
-            store.devices(mesh.groupId)
-                .filter { it.trusted && it.deviceId != identity.deviceId }
-                .map { device ->
-                    val live = discovered[device.deviceId]
-                    if (live != null) store.markSeen(mesh.groupId, device.deviceId, live.lastSeenAtMillis)
-                    MeshPeer(
-                        device.deviceId,
-                        device.displayName,
-                        live != null || device.deviceId in activeSessions,
-                        live?.lastSeenAtMillis ?: device.lastSeenAtMillis,
-                        syncing = device.deviceId in activeSessions,
-                        syncProgress = sessionProgress[device.deviceId],
-                    )
-                }
-        }.orEmpty()
+        val peers = profile?.let { peerList(it, discovered) }.orEmpty()
         mutableState.value = mutableState.value.copy(
             localDeviceId = identity.deviceId,
             profile = profile,
@@ -647,6 +685,46 @@ class MeshRuntime(
             attemptsRemaining = preferences.pairingAttemptState().normalized().attemptsRemaining,
             error = null,
         )
+    }
+
+    private fun peerList(profile: MeshProfile, discovered: Map<String, DiscoveredPeer>): List<MeshPeer> {
+        // A device that has gone has its last time written once, here, rather than on every announcement.
+        lastHeardAtMillis.keys.filterNot(discovered::containsKey).forEach { deviceId ->
+            lastHeardAtMillis.remove(deviceId)?.let { store.markSeen(profile.groupId, deviceId, it) }
+        }
+        return store.devices(profile.groupId)
+            .filter { it.trusted && it.deviceId != identity.deviceId }
+            .map { device ->
+                val live = discovered[device.deviceId]
+                if (live != null) store.markSeen(profile.groupId, device.deviceId, live.lastSeenAtMillis)
+                MeshPeer(
+                    device.deviceId,
+                    device.displayName,
+                    live != null || device.deviceId in activeSessions,
+                    live?.lastSeenAtMillis ?: device.lastSeenAtMillis,
+                    syncing = device.deviceId in syncingPeers,
+                    syncProgress = sessionProgress[device.deviceId],
+                )
+            }
+    }
+
+    /** Updates who is online. The status line, any error on show and everything else are left alone. */
+    private fun refreshPeers(discovered: Map<String, DiscoveredPeer>) {
+        val profile = store.profile() ?: return
+        val peers = peerList(profile, discovered)
+        mutableState.update { it.copy(peers = peers) }
+    }
+
+    /** Reloads what a sync changes as it runs, leaving the status line, any error and the peers alone. */
+    private fun refreshSyncedData() {
+        val profile = store.profile() ?: return
+        val folders = store.folders(profile.groupId, identity.deviceId)
+        val chatMessages = store.chatMessages(profile.groupId)
+        val history = store.fileHistory()
+        val conflicts = store.unresolvedConflictReviews()
+        mutableState.update {
+            it.copy(folders = folders, chatMessages = chatMessages, fileHistory = history, conflicts = conflicts)
+        }
     }
 
     private fun startMeshNetworking(profile: MeshProfile) {
@@ -682,15 +760,27 @@ class MeshRuntime(
                 connection.declineAsBusy()
                 return
             }
-            updatePeerSyncState(remoteId)
+            val peerName = peerDisplayName(profile, remoteId)
+            val sessionStartedAtNanos = System.nanoTime()
+            fun elapsed() = "%.1f s".format(java.util.Locale.ROOT, (System.nanoTime() - sessionStartedAtNanos) / 1_000_000_000.0)
+            var filesSynced = false
+            var putOff = false
+            SyncLog.info("Sync with $peerName started")
             try {
-                syncMutex.withLock {
+                // One device is served at a time. A device that has waited this long is told so; left
+                // on a silent connection it gives up at the five-minute limit and reports a failed sync.
+                if (!syncMutex.lockWithin(SESSION_QUEUE_WAIT_MILLIS)) {
+                    putOff = true
+                    SyncLog.info("Sync with $peerName put off after ${elapsed()}: this Mac is still busy with another device")
+                    connection.declineAsBusy()
+                    throw PeerSessionBusyException()
+                }
+                try {
                     var transferred = 0L
                     var incomingTransferred = 0L
                     var incomingTotal = 0L
                     var displayedPercent = -1
                     val startedAt = System.nanoTime()
-                    mutableState.value = mutableState.value.copy(status = "Scanning configured folders…")
                     val result = MeshFileSyncSession(
                         store = store,
                         identity = identity,
@@ -726,9 +816,23 @@ class MeshRuntime(
                                 }
                             }
                         },
+                        // Nothing is shown until the peer answers. A peer that declines as busy used to
+                        // leave "Scanning configured folders…" on screen with nothing being scanned.
+                        onPeerAnswered = {
+                            syncingPeers.add(remoteId)
+                            updatePeerSyncState(remoteId)
+                            mutableState.value = mutableState.value.copy(status = "Scanning configured folders…")
+                        },
                     ).runFiles(connection, remoteId)
                     lastSessionAtMillis[remoteId] = System.currentTimeMillis()
+                    connectionBackoff.succeeded(remoteId)
+                    reportedFailures.remove(remoteId)
                     val conflicts = store.unresolvedConflicts().size
+                    filesSynced = true
+                    SyncLog.info(
+                        "Sync with $peerName completed in ${elapsed()}: ${result.appliedChangeCount} changes applied" +
+                            if (conflicts == 0) "" else ", $conflicts conflicts need review",
+                    )
                     refresh(if (conflicts == 0) "Files synced" else "$conflicts file conflict${if (conflicts == 1) "" else "s"} need review")
                     if (result.appliedChangeCount > 0 || result.metadataChanged) {
                         connectToAvailablePeers(
@@ -738,24 +842,45 @@ class MeshRuntime(
                             sourcePeerId = remoteId,
                         )
                     }
+                } finally {
+                    syncMutex.unlock()
                 }
                 // Keep the peer authenticated and tracked, but let other peers sync files meanwhile.
                 exchangeMeshUpdates(updateCache, identity.deviceId, remoteId, connection)
+            } catch (error: Throwable) {
+                when {
+                    error is PeerSessionBusyException -> if (!putOff)
+                        SyncLog.info("Sync with $peerName stepped aside after ${elapsed()}: the peer is busy with another session")
+                    error is CancellationException -> if (!filesSynced) {
+                        SyncLog.warn("Sync with $peerName interrupted after ${elapsed()}: syncing stopped before it finished")
+                    }
+                    filesSynced -> SyncLog.warn("Update exchange with $peerName ended early after ${elapsed()}", error)
+                    else -> SyncLog.error("Sync with $peerName failed after ${elapsed()}", error)
+                }
+                throw error
             } finally {
                 sessionProgress.remove(remoteId)
+                syncingPeers.remove(remoteId)
                 activeSessions.remove(remoteId)
                 updatePeerSyncState(remoteId)
             }
+        } catch (error: Throwable) {
+            // A failed sync is logged above; this covers a peer that never got as far as syncing.
+            if (error !is PeerSessionBusyException) SyncLog.warnRepeating("handshake", "A peer connection failed before syncing", error)
+            throw error
         } finally {
             stableConnections.remove(connection)
         }
     }
 
+    private fun peerDisplayName(profile: MeshProfile, deviceId: String): String =
+        store.devices(profile.groupId).firstOrNull { it.deviceId == deviceId }?.displayName ?: deviceId.take(8)
+
     private fun updatePeerSyncState(peerId: String) {
         mutableState.value = mutableState.value.copy(
             peers = mutableState.value.peers.map { peer ->
                 if (peer.deviceId == peerId) peer.copy(
-                    syncing = peerId in activeSessions,
+                    syncing = peerId in syncingPeers,
                     syncProgress = sessionProgress[peerId],
                 ) else peer
             },
@@ -777,7 +902,8 @@ class MeshRuntime(
             .associateBy(DiscoveredPeer::deviceId)
         val targetIds = if (initiatorOrdering) {
             val remaining = (ROUTING_FANOUT - automaticallyContactedPeers.size).coerceAtLeast(0)
-            initialMeshFanoutTargets(identity.deviceId, available.keys, ROUTING_FANOUT)
+            // A peer that keeps failing is left alone for a while; Sync now still tries it at once.
+            initialMeshFanoutTargets(identity.deviceId, available.keys.filter(connectionBackoff::ready), ROUTING_FANOUT)
                 .filterNot(automaticallyContactedPeers::contains)
                 .take(remaining)
                 .also { automaticallyContactedPeers.addAll(it) }
@@ -813,18 +939,20 @@ class MeshRuntime(
         automaticallyContactedPeers.remove(peerId)
         connectionJobs.remove(peerId)
         if (error is CancellationException || error is PeerSessionBusyException) return
+        connectionBackoff.failed(peerId)
         val peerName = store.profile()
             ?.let { profile -> store.devices(profile.groupId).firstOrNull { it.deviceId == peerId } }
             ?.displayName
             ?: "Trusted device"
+        SyncLog.warnRepeating("connect:$peerId", "Could not sync with $peerName", error)
         val current = mutableState.value
         mutableState.value = if (error.isTransientPeerAvailabilityFailure()) {
             current.copy(status = "$peerName is unavailable · retrying automatically")
         } else {
-            current.copy(
-                status = "$peerName needs attention",
-                error = error.message?.takeIf(String::isNotBlank) ?: "Secure mesh session failed",
-            )
+            val message = error.message?.takeIf(String::isNotBlank) ?: "Secure mesh session failed"
+            // The same failure is raised once, not again on every retry.
+            val alreadyShown = reportedFailures.put(peerId, message) == message
+            current.copy(status = "$peerName needs attention", error = if (alreadyShown) current.error else message)
         }
     }
 
@@ -942,7 +1070,10 @@ class MeshRuntime(
         if (closing) return
         val changed = discoveryActive != active
         discoveryActive = active
-        if (changed && active) automaticallyContactedPeers.clear()
+        if (changed && active) {
+            automaticallyContactedPeers.clear()
+            connectionBackoff.clear()
+        }
         if (!active) {
             discoveryRetryJob?.cancel()
             discoveryRetryJob = null
@@ -1006,6 +1137,11 @@ class MeshRuntime(
         // Socket closure above makes blocking TLS operations terminate; only close SQLite after
         // every runtime and server job has stopped using it.
         retiredPeerServers.clear()
+        runCatching {
+            store.profile()?.let { profile ->
+                lastHeardAtMillis.forEach { (deviceId, atMillis) -> store.markSeen(profile.groupId, deviceId, atMillis) }
+            }
+        }
         store.close()
     }
 }
@@ -1014,6 +1150,10 @@ private const val ROUTING_FANOUT = 2
 private const val DISCOVERY_RETRY_INITIAL_MILLIS = 1_000L
 private const val DISCOVERY_RETRY_MAX_MILLIS = 30_000L
 private const val ROUTING_SETTLE_MILLIS = 750L
+private const val CONNECTION_RETRY_MILLIS = 5_000L
+private const val LIVE_REFRESH_MILLIS = 1_000L
+private const val SESSION_QUEUE_WAIT_MILLIS = 120_000L
+private const val QUEUE_POLL_MILLIS = 100L
 private const val FOREGROUND_WIFI_POLL_MILLIS = 10_000L
 private const val BACKGROUND_WIFI_POLL_MILLIS = 60_000L
 
@@ -1022,6 +1162,59 @@ private fun mergeDiscoveredPeers(
     bonjour: Map<String, DiscoveredPeer>,
 ): Map<String, DiscoveredPeer> = (fallback.keys + bonjour.keys).associateWith { deviceId ->
     listOfNotNull(fallback[deviceId], bonjour[deviceId]).maxBy(DiscoveredPeer::lastSeenAtMillis)
+}
+
+/**
+ * Passes the discovered peers on only when a device appears, leaves or moves to another address,
+ * not each time one of them is heard from again.
+ */
+internal fun Flow<Map<String, DiscoveredPeer>>.whenPeersComeOrGo(): Flow<Map<String, DiscoveredPeer>> =
+    distinctUntilChangedBy { peers ->
+        peers.mapValues { (_, peer) -> Triple(peer.address, peer.port, peer.protocolMajor) }
+    }
+
+/**
+ * Spaces out automatic retries to a peer that keeps failing: 5 s after the first failure, doubling
+ * to five minutes. Without it an unreachable or misbehaving peer was dialled about once a second.
+ */
+internal class ConnectionBackoff(
+    private val firstDelayMillis: Long = CONNECTION_RETRY_MILLIS,
+    private val maxDelayMillis: Long = 5 * 60_000L,
+    private val now: () -> Long = System::currentTimeMillis,
+) {
+    private val failures = ConcurrentHashMap<String, Int>()
+    private val notBeforeMillis = ConcurrentHashMap<String, Long>()
+
+    fun ready(peerId: String): Boolean = (notBeforeMillis[peerId] ?: 0L) <= now()
+
+    fun failed(peerId: String) {
+        val count = failures.merge(peerId, 1, Int::plus) ?: 1
+        val delayMillis = (firstDelayMillis shl (count - 1).coerceAtMost(20)).coerceAtMost(maxDelayMillis)
+        notBeforeMillis[peerId] = now() + delayMillis
+    }
+
+    fun succeeded(peerId: String) {
+        failures.remove(peerId)
+        notBeforeMillis.remove(peerId)
+    }
+
+    fun clear() {
+        failures.clear()
+        notBeforeMillis.clear()
+    }
+}
+
+/**
+ * Takes the lock if it comes free within [timeoutMillis]. A timeout wrapped around [Mutex.lock] can
+ * fire just as the lock is granted and leave it held for good, which would stop every later sync.
+ */
+internal suspend fun Mutex.lockWithin(timeoutMillis: Long): Boolean {
+    val deadlineNanos = System.nanoTime() + timeoutMillis * 1_000_000
+    while (!tryLock()) {
+        if (System.nanoTime() >= deadlineNanos) return false
+        delay(QUEUE_POLL_MILLIS)
+    }
+    return true
 }
 
 private data class PairingCodeOffer(

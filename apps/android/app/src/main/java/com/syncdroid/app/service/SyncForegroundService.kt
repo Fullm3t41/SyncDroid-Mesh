@@ -8,7 +8,10 @@ import android.content.pm.ServiceInfo
 import android.os.IBinder
 import android.text.format.DateFormat
 import androidx.core.app.ServiceCompat
+import com.syncdroid.app.BuildConfig
 import com.syncdroid.app.data.SyncDroidDatabase
+import com.syncdroid.app.diagnostics.AndroidSyncLog
+import com.syncdroid.shared.diagnostics.SyncLog
 import com.syncdroid.app.sync.FileHistoryRepository
 import com.syncdroid.app.mesh.AndroidDeviceIdentity
 import com.syncdroid.app.mesh.LocalDeviceNameStore
@@ -69,6 +72,9 @@ class SyncForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        AndroidSyncLog.install(this)
+        // A start with no "stopped" line before it means Android ended the app without warning.
+        SyncLog.info("Background sync service started (SyncDroid-Mesh ${BuildConfig.VERSION_NAME})")
         database = SyncDroidDatabase.get(this)
         identity = AndroidDeviceIdentity()
         notification = SyncServiceNotification(this)
@@ -153,6 +159,7 @@ class SyncForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        SyncLog.info("Background sync service stopped")
         reconcileJob?.cancel()
         runtime?.close()
         runtime = null
@@ -338,6 +345,7 @@ class SyncForegroundService : Service() {
         } catch (error: Throwable) {
             runtime = null
             newRuntime.close()
+            SyncLog.error("Background sync could not start", error)
             setStatus("Background sync unavailable", error.message ?: "Could not start the local mesh")
         }
     }
@@ -371,10 +379,12 @@ class SyncForegroundService : Service() {
                 }
             }
             is MeshRuntimeEvent.TransferProgress -> {
-                activePeers[event.peerId] = event.peerName
-                peerTransferRates[event.peerId] = event.bytesPerSecond
-                peerTransferProgress[event.peerId] = event
-                showActiveSyncStatus()
+                // Progress never starts a sync: a late sample must not bring back one that has ended.
+                if (event.peerId in activePeers) {
+                    peerTransferRates[event.peerId] = event.bytesPerSecond
+                    peerTransferProgress[event.peerId] = event
+                    showActiveSyncStatus()
+                }
             }
             is MeshRuntimeEvent.SyncCompleted -> {
                 activePeers.remove(event.peerId)

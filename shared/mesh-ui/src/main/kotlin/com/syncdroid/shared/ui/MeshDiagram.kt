@@ -28,8 +28,11 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import java.text.DateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
+import java.util.Locale
 
 internal data class DiagramPeer(
     val name: String,
@@ -124,7 +127,7 @@ internal fun MeshDiagram(
                     val detail = when {
                         peer.syncing -> peer.syncProgress?.let { "Syncing ${(it.coerceIn(0f, 1f) * 100).toInt()}%" } ?: "Syncing…"
                         peer.online -> "Online"
-                        else -> peer.lastOnlineAtMillis.lastOnlineLabel()
+                        else -> lastSeenLabel(peer.lastOnlineAtMillis)
                     }
                     Text(detail, style = MaterialTheme.typography.labelSmall,
                         color = muted, textAlign = TextAlign.Center, modifier = Modifier.background(surface))
@@ -158,7 +161,20 @@ internal fun MeshDiagram(
     }
 }
 
-private fun Long?.lastOnlineLabel(): String {
-    if (this == null) return "Offline"
-    return "Last seen " + DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(this))
+/**
+ * When a device that is not here now was last seen: the time if that was today, otherwise the date.
+ * A date and a time together are wider than a device's label, and wrapped with "PM" on a line of
+ * its own.
+ */
+internal fun lastSeenLabel(
+    lastOnlineAtMillis: Long?,
+    now: ZonedDateTime = ZonedDateTime.now(),
+    locale: Locale = Locale.getDefault(),
+): String {
+    if (lastOnlineAtMillis == null) return "Offline"
+    val seen = Instant.ofEpochMilli(lastOnlineAtMillis).atZone(now.zone)
+    val format = if (seen.toLocalDate() == now.toLocalDate()) DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT)
+    else DateTimeFormatter.ofLocalizedDate(FormatStyle.SHORT)
+    // Some locales separate the time from AM/PM with a narrow no-break space; keep it a plain one.
+    return "Last seen " + seen.format(format.withLocale(locale)).replace('\u202F', ' ')
 }

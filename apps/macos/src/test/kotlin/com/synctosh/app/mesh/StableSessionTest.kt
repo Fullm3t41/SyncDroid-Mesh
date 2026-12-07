@@ -42,6 +42,7 @@ class StableSessionTest {
                 joinerStore.recordTlsKey(profile.groupId, inviterIdentity.deviceId, inviterIdentity.publicKey.encoded)
 
                 val serverDone = CompletableDeferred<Unit>()
+                var answered = 0
                 val server = MeshPeerServer(DeviceTlsContext(inviterIdentity, allowUnknownPeer = true)) { connection ->
                     val remote = StablePeerAuthenticator(inviterStore, inviterIdentity, profile.groupId).authenticate(connection)
                     MetadataOnlyMeshSession(inviterStore, inviterIdentity, profile).run(connection, remote)
@@ -53,9 +54,12 @@ class StableSessionTest {
                         .connect(InetAddress.getLoopbackAddress(), port)
                         .use { connection ->
                             val remote = StablePeerAuthenticator(joinerStore, joinerIdentity, joinerProfile.groupId).authenticate(connection)
-                            MetadataOnlyMeshSession(joinerStore, joinerIdentity, joinerProfile).run(connection, remote)
+                            assertTrue(connection.peerSupportsKeepAlive, "Two current versions agree to use keep-alives")
+                            MeshFileSyncSession(joinerStore, joinerIdentity, joinerProfile, onPeerAnswered = { answered++ })
+                                .run(connection, remote)
                         }
                     withTimeout(10_000) { serverDone.await() }
+                    assertEquals(1, answered, "A session the peer takes up is announced once")
                     assertTrue(inviterStore.devices(profile.groupId).first { it.deviceId == joinerIdentity.deviceId }.lastSeenAtMillis != null)
                     assertTrue(joinerStore.devices(profile.groupId).first { it.deviceId == inviterIdentity.deviceId }.lastSeenAtMillis != null)
                     assertEquals(listOf(inviterMessage, joinerMessage), inviterStore.chatMessages(profile.groupId))
@@ -101,9 +105,13 @@ class StableSessionTest {
                         .connect(InetAddress.getLoopbackAddress(), port)
                         .use { connection ->
                             val remote = StablePeerAuthenticator(joinerStore, joinerIdentity, joinerProfile.groupId).authenticate(connection)
+                            var answered = 0
                             assertFailsWith<PeerSessionBusyException> {
-                                MeshFileSyncSession(joinerStore, joinerIdentity, joinerProfile).runFiles(connection, remote)
+                                MeshFileSyncSession(joinerStore, joinerIdentity, joinerProfile, onPeerAnswered = { answered++ })
+                                    .runFiles(connection, remote)
                             }
+                            // A declined session never started, so nothing may show the peer as syncing.
+                            assertEquals(0, answered)
                         }
                 } finally {
                     server.close()

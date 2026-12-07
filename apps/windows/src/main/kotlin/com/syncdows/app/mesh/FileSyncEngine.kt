@@ -1,5 +1,7 @@
 package com.syncdows.app.mesh
 
+import com.syncdroid.shared.diagnostics.SyncLog
+import com.syncdroid.shared.sync.ScanHashCache
 import com.syncdroid.shared.sync.isSyncIgnoredPath
 import com.syncdroid.shared.sync.IndexExportRange
 import com.syncdroid.shared.sync.FileSyncState
@@ -294,7 +296,7 @@ class FileSyncEngine(
     private fun scanFolder(folder: MeshFolder, recordHistory: Boolean) {
         val root = Path.of(requireNotNull(folder.localPath)).toAbsolutePath().normalize()
         require(Files.isDirectory(root)) { "Configured folder is unavailable: ${folder.displayName}" }
-        val scanned = scanFiles(root, folder.includePatterns, folder.excludePatterns)
+        val scanned = scanWithCache(folder, root)
         val previous = store.fileVersions(folder.folderId).associateBy(FileVersion::relativePath)
         val priorState = store.folderIndexState(folder.folderId, identity.deviceId)
         val state = priorState ?: FolderIndexState(
@@ -374,6 +376,33 @@ class FileSyncEngine(
         }
     }
 
+    /**
+     * Scans [root] with this folder's hash cache so unchanged files are not read again, and keeps
+     * whatever was read even when the scan fails part-way.
+     */
+    private fun scanWithCache(folder: MeshFolder, root: Path): List<ScannedFile> {
+        val indexed = store.fileVersions(folder.folderId).filterNot(FileVersion::deleted)
+            .associate { it.relativePath to it.contentSha256 }
+        val cache = ScanHashCache.open(
+            store.storageDirectory.resolve("scan-cache"), folder.folderId, root.toString(), indexed,
+        )
+        val startedAtNanos = System.nanoTime()
+        var scanned: List<ScannedFile>? = null
+        try {
+            return scanFiles(root, folder.includePatterns, folder.excludePatterns, cache).also { scanned = it }
+        } finally {
+            cache.save(scanned?.mapTo(mutableSetOf(), ScannedFile::relativePath))
+            val seconds = (System.nanoTime() - startedAtNanos) / 1_000_000_000.0
+            if (scanned == null || cache.hashedCount > 0 || seconds >= SLOW_SCAN_SECONDS) {
+                val outcome = scanned?.let { "${it.size} files" } ?: "did not finish"
+                SyncLog.info(
+                    "Scanned \"${folder.displayName}\": $outcome, ${cache.hashedCount} read, " +
+                        "${cache.reusedCount} unchanged, " + "%.1f s".format(java.util.Locale.ROOT, seconds),
+                )
+            }
+        }
+    }
+
     private fun FileVersion.toIndexedRecord(root: Path): IndexedFileRecord {
         val manifest = if (!deleted && sizeBytes >= BlockManifestBuilder.RESUMABLE_THRESHOLD_BYTES) {
             store.localBlockManifest(this) ?: BlockManifestBuilder.build(this, root.resolve(relativePath)).also {
@@ -426,7 +455,9 @@ internal fun parentSpelledDifferently(root: Path, relativePath: String): Boolean
 
 private data class ScannedFile(val relativePath: String, val sizeBytes: Long, val modifiedAtMillis: Long, val sha256: String)
 
-private fun scanFiles(root: Path, includes: List<String>, excludes: List<String>): List<ScannedFile> {
+private const val SLOW_SCAN_SECONDS = 5.0
+
+private fun scanFiles(root: Path, includes: List<String>, excludes: List<String>, cache: ScanHashCache?): List<ScannedFile> {
     val rootReal = root.toRealPath()
     return Files.walk(rootReal).use { paths ->
         paths.filter { path ->
@@ -436,18 +467,23 @@ private fun scanFiles(root: Path, includes: List<String>, excludes: List<String>
             require(real.startsWith(rootReal)) { "Folder contains a file outside its root" }
             rootReal.relativize(real).invariantSeparatorsPathString to real
         }.filter { (relativePath) -> !isSyncIgnoredPath(relativePath) && shouldSync(relativePath, includes, excludes) }
-            .map { (relativePath, path) -> stableFile(relativePath, path) }
+            .map { (relativePath, path) -> stableFile(relativePath, path, cache) }
             .sorted(compareBy(ScannedFile::relativePath))
             .toList()
     }
 }
 
-private fun stableFile(relativePath: String, path: Path): ScannedFile {
+private fun stableFile(relativePath: String, path: Path, cache: ScanHashCache?): ScannedFile {
     repeat(2) {
+        val startedAtMillis = System.currentTimeMillis()
         val size = Files.size(path)
         val modified = Files.getLastModifiedTime(path).toMillis()
+        cache?.reusableHash(relativePath, size, modified)?.let { known ->
+            return ScannedFile(relativePath, size, modified, known)
+        }
         val hash = Files.newInputStream(path).buffered().use(::sha256Hex)
         if (size == Files.size(path) && modified == Files.getLastModifiedTime(path).toMillis()) {
+            cache?.record(relativePath, size, modified, hash, startedAtMillis)
             return ScannedFile(relativePath, size, modified, hash)
         }
     }
@@ -492,6 +528,7 @@ fun sha256Hex(input: java.io.InputStream): String {
     while (true) {
         val count = input.read(buffer)
         if (count < 0) break
+        com.syncdroid.shared.sync.LocalWorkPulse.beat()
         if (count > 0) digest.update(buffer, 0, count)
     }
     return digest.digest().joinToString("") { "%02x".format(it) }

@@ -12,6 +12,8 @@ import com.syncdroid.app.data.SyncDao
 import com.syncdroid.app.data.SyncDroidDatabase
 import com.syncdroid.app.mesh.DeviceSigner
 import com.syncdroid.app.storage.SyncFilterRules
+import com.syncdroid.shared.diagnostics.SyncLog
+import com.syncdroid.shared.sync.ScanHashCache
 import com.syncdroid.shared.sync.shouldFinalizeOverwriteOnlyException
 import java.io.File
 import java.nio.charset.StandardCharsets
@@ -23,6 +25,8 @@ class SnapshotRepository(
     signer: DeviceSigner,
     private val scanner: DirectFolderScanner = DirectFolderScanner(),
     private val epochSource: () -> Long = ::randomIndexEpoch,
+    /** Where per-folder hash caches are kept; null reads every file on every scan. */
+    private val scanCacheDirectory: File? = null,
 ) {
     private val syncDao: SyncDao = database.syncDao()
     private val meshDao = database.meshDao()
@@ -38,7 +42,9 @@ class SnapshotRepository(
         val baseline = syncDao.folderIndexState(folderId, originDeviceId)?.maxSequence
         val localExceptions = exceptionRepository.locallyActivePaths(folderId, originDeviceId)
         val presentPaths = scanner.listRelativeFilePaths(rootDirectory)
-        val scannedFiles = scanner.scan(rootDirectory, rules, localExceptions)
+        val scannedFiles = scanWithCache(folderId, rootDirectory.canonicalPath) { cache ->
+            scanner.scan(rootDirectory, rules, localExceptions, cache)
+        }
         return persistScan(folderId, originDeviceId, scannedFiles, presentPaths, nowMillis, baseline)
     }
 
@@ -54,8 +60,43 @@ class SnapshotRepository(
         val localExceptions = exceptionRepository.locallyActivePaths(folderId, originDeviceId)
         val treeScanner = DocumentTreeScanner(context)
         val presentPaths = treeScanner.listRelativeFilePaths(treeUri)
-        val scannedFiles = treeScanner.scan(treeUri, rules, localExceptions)
+        val scannedFiles = scanWithCache(folderId, treeUri.toString()) { cache ->
+            treeScanner.scan(treeUri, rules, localExceptions, cache)
+        }
         return persistScan(folderId, originDeviceId, scannedFiles, presentPaths, nowMillis, baseline)
+    }
+
+    /**
+     * Runs [scan] with this folder's hash cache so unchanged files are not read again, and keeps
+     * whatever was read even when the scan fails part-way.
+     */
+    private suspend fun scanWithCache(
+        folderId: String,
+        rootKey: String,
+        scan: (ScanHashCache?) -> List<FileManifestEntry>,
+    ): List<FileManifestEntry> {
+        val cache = scanCacheDirectory?.let { directory ->
+            val indexed = syncDao.fileVersions(folderId).filterNot(FileVersionEntity::deleted)
+                .associate { it.relativePath to it.contentSha256 }
+            ScanHashCache.open(directory.toPath(), folderId, rootKey, indexed)
+        }
+        val startedAtNanos = System.nanoTime()
+        var scanned: List<FileManifestEntry>? = null
+        try {
+            return scan(cache).also { scanned = it }
+        } finally {
+            cache?.save(scanned?.mapTo(mutableSetOf(), FileManifestEntry::relativePath))
+            val seconds = (System.nanoTime() - startedAtNanos) / 1_000_000_000.0
+            val read = cache?.hashedCount ?: scanned?.size ?: 0
+            if (scanned == null || read > 0 || seconds >= SLOW_SCAN_SECONDS) {
+                val name = syncDao.getFolder(folderId)?.displayName ?: folderId
+                val outcome = scanned?.let { "${it.size} files" } ?: "did not finish"
+                SyncLog.info(
+                    "Scanned \"$name\": $outcome, $read read, ${cache?.reusedCount ?: 0} unchanged, " +
+                        "%.1f s".format(java.util.Locale.ROOT, seconds),
+                )
+            }
+        }
     }
 
     /**
@@ -361,6 +402,8 @@ private fun FileManifestEntry.toEntity(snapshotId: String) = SnapshotFileEntity(
 private fun stableLegacyFileId(folderId: String, path: String): String = UUID.nameUUIDFromBytes(
     "$folderId\u0000$path".toByteArray(StandardCharsets.UTF_8),
 ).toString()
+
+private const val SLOW_SCAN_SECONDS = 5.0
 
 private fun randomIndexEpoch(): Long = SecureRandom().nextLong().nonZeroEpoch()
 private fun Long.nonZeroEpoch(): Long = (this and Long.MAX_VALUE).coerceAtLeast(1)

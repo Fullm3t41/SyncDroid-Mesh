@@ -2,6 +2,7 @@ package com.syncdroid.app.sync
 
 import com.syncdroid.shared.sync.isSyncIgnoredPath
 import com.syncdroid.app.storage.SyncFilterRules
+import com.syncdroid.shared.sync.ScanHashCache
 import java.io.File
 import java.io.FileInputStream
 
@@ -23,6 +24,7 @@ class DirectFolderScanner {
         rootDirectory: File,
         rules: SyncFilterRules,
         excludedRelativePaths: Set<String> = emptySet(),
+        cache: ScanHashCache? = null,
     ): List<FileManifestEntry> {
         val root = rootDirectory.canonicalFile
         require(root.isDirectory) { "Sync root is not a readable directory" }
@@ -38,17 +40,22 @@ class DirectFolderScanner {
             .filter { (relativePath) ->
                 relativePath !in excludedRelativePaths && !isSyncIgnoredPath(relativePath) && rules.shouldSync(relativePath)
             }
-            .map { (relativePath, file) -> stableEntry(relativePath, file) }
+            .map { (relativePath, file) -> stableEntry(relativePath, file, cache) }
             .sortedBy(FileManifestEntry::relativePath)
             .toList()
     }
 
-    private fun stableEntry(relativePath: String, file: File): FileManifestEntry {
+    private fun stableEntry(relativePath: String, file: File, cache: ScanHashCache?): FileManifestEntry {
         repeat(MAX_HASH_ATTEMPTS) {
+            val startedAtMillis = System.currentTimeMillis()
             val sizeBefore = file.length()
             val modifiedBefore = file.lastModified()
+            cache?.reusableHash(relativePath, sizeBefore, modifiedBefore)?.let { known ->
+                return FileManifestEntry(relativePath, sizeBefore, modifiedBefore, known)
+            }
             val hash = FileInputStream(file).buffered().use(FileHasher::sha256)
             if (sizeBefore == file.length() && modifiedBefore == file.lastModified()) {
+                cache?.record(relativePath, sizeBefore, modifiedBefore, hash, startedAtMillis)
                 return FileManifestEntry(
                     relativePath = relativePath,
                     sizeBytes = sizeBefore,

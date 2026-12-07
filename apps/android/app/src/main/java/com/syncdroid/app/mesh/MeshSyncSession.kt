@@ -67,6 +67,11 @@ class MeshSyncSession(
     private val onIncomingTransferPlanned: (Long) -> Unit = {},
     private val onIncomingBytesTransferred: (Long) -> Unit = {},
     onFileTransfer: (LiveFileTransfer?) -> Unit = {},
+    /**
+     * Called once the peer has answered the opening message, which is the first sign it has taken
+     * this session rather than declining it as busy or leaving it queued behind another device.
+     */
+    private val onPeerAnswered: () -> Unit = {},
 ) {
     private val fileTransfer = FileTransferMonitor(onChange = onFileTransfer)
 
@@ -79,7 +84,11 @@ class MeshSyncSession(
     private val syncDao = database.syncDao()
     private val replication = MeshReplicationRepository(database, identity)
     private val folderExceptions = FolderExceptionRepository(database, identity)
-    private val snapshots = SnapshotRepository(database, identity)
+    private val snapshots = SnapshotRepository(
+        database,
+        identity,
+        scanCacheDirectory = File(appContext.filesDir, "scan-cache"),
+    )
     private val remoteIndexes = RemoteIndexRepository(database, identity.deviceId)
     private val blockManifests = BlockManifestRepository(syncDao)
     private val fileHistory = FileHistoryRepository(appContext, database, identity.deviceId)
@@ -105,7 +114,7 @@ class MeshSyncSession(
     }
 
     suspend fun runFiles(connection: AuthenticatedPeerConnection): MeshSyncResult = com.syncdroid.app.cloud.CloudTransferGate.tryMesh {
-        fileTransfer.duringSession { runFilesAdmitted(connection) }
+        fileTransfer.duringSession { connection.keepingAlive { runFilesAdmitted(connection) } }
     } ?: run {
         connection.declineBusySession()
         throw PeerSessionBusyException()
@@ -118,6 +127,7 @@ class MeshSyncSession(
         }
 
         val receiveResult = exchangeMetadata(connection)
+        onPeerAnswered()
         exchangeFolderKeys(connection)
         chatAttachments.cleanupExpired(groupId)
         cleanupStaleTransfers()

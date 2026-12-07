@@ -1,6 +1,9 @@
 package com.syncdroid.app.mesh
 
 import android.util.Log
+import com.syncdroid.shared.diagnostics.SyncLog
+import com.syncdroid.shared.protocol.PEER_CAPABILITY_KEEP_ALIVE
+import com.syncdroid.shared.sync.withSessionKeepAlive
 import java.io.Closeable
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -8,6 +11,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
 import kotlinx.coroutines.CoroutineScope
@@ -26,6 +30,12 @@ class AuthenticatedPeerConnection internal constructor(
 ) : Closeable {
     var peer: PeerIdentity = initialPeer
         private set
+
+    /** Whether the peer skips empty frames. Versions before keep-alives fail the sync on one. */
+    @Volatile
+    var peerSupportsKeepAlive: Boolean = false
+        private set
+    private val lastSentAtMillis = AtomicLong(System.currentTimeMillis())
     private val input = DataInputStream(socket.inputStream.buffered())
     private val output = DataOutputStream(socket.outputStream.buffered())
 
@@ -36,13 +46,22 @@ class AuthenticatedPeerConnection internal constructor(
             output.write(message)
             output.flush()
         }
+        lastSentAtMillis.set(System.currentTimeMillis())
     }
 
-    suspend fun receive(): ByteArray = withContext(Dispatchers.IO) {
-        val size = input.readInt()
-        require(size in 0..MAX_MESSAGE_BYTES) { "Invalid mesh message size" }
-        ByteArray(size).also(input::readFully)
+    suspend fun receive(): ByteArray = withContext(Dispatchers.IO) { readMeshMessage(input) }
+
+    private suspend fun sendKeepAlive() = withContext(Dispatchers.IO) {
+        synchronized(output) {
+            output.writeInt(0)
+            output.flush()
+        }
+        lastSentAtMillis.set(System.currentTimeMillis())
     }
+
+    /** Runs a sync, telling the peer every so often that slow local work is still moving. */
+    internal suspend fun <T> keepingAlive(block: suspend () -> T): T =
+        withSessionKeepAlive(peerSupportsKeepAlive, lastSentAtMillis::get, ::sendKeepAlive, block = block)
 
     /** Discards incoming messages until the peer hangs up or [timeoutMillis] passes. */
     internal suspend fun drainUntilClosed(timeoutMillis: Long) {
@@ -65,8 +84,22 @@ class AuthenticatedPeerConnection internal constructor(
 
     override fun close() = socket.close()
 
-    internal fun bindAuthenticatedPeer(value: PeerIdentity) {
+    internal fun bindAuthenticatedPeer(value: PeerIdentity, capabilities: Set<String> = emptySet()) {
         peer = value
+        peerSupportsKeepAlive = PEER_CAPABILITY_KEEP_ALIVE in capabilities
+    }
+}
+
+/**
+ * Reads the next message, passing over keep-alives. A keep-alive is an empty frame: the peer is
+ * busy scanning or writing and has nothing to say yet. No real message is empty, and reading one
+ * restarts the socket's inactivity limit.
+ */
+internal fun readMeshMessage(input: DataInputStream): ByteArray {
+    while (true) {
+        val size = input.readInt()
+        require(size in 0..MAX_MESSAGE_BYTES) { "Invalid mesh message size" }
+        if (size > 0) return ByteArray(size).also(input::readFully)
     }
 }
 
@@ -94,6 +127,7 @@ class MeshPeerServer(
                     if (!running.get() || server.isClosed) break
                     // A transient accept failure must not take down the listener (or the app).
                     Log.w(TAG, "Could not accept a peer connection", error)
+                    SyncLog.warnRepeating("accept", "Could not accept a peer connection", error)
                     delay(ACCEPT_RETRY_MILLIS)
                     continue
                 }
@@ -107,6 +141,13 @@ class MeshPeerServer(
                             AuthenticatedPeerConnection(socket, socket.authenticatedPeerIdentity()).use { onConnection(it) }
                         }.onFailure { error ->
                             Log.e(TAG, "Incoming peer connection failed", error)
+                            if (error !is PeerSessionBusyException) {
+                                SyncLog.warnRepeating(
+                                    "incoming:${socket.inetAddress?.hostAddress}",
+                                    "Incoming connection from ${socket.inetAddress?.hostAddress} failed",
+                                    error,
+                                )
+                            }
                         }
                     } finally {
                         activeSockets -= socket

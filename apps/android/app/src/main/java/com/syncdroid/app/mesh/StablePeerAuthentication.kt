@@ -1,6 +1,8 @@
 package com.syncdroid.app.mesh
 
 import com.syncdroid.app.data.SyncDroidDatabase
+import com.syncdroid.shared.protocol.capabilities
+import com.syncdroid.shared.protocol.stablePeerProofNonce
 import com.syncdroid.shared.protocol.verifyEcdsaSha256
 import java.security.SecureRandom
 import java.util.Base64
@@ -26,7 +28,7 @@ class StablePeerAuthenticator(
         }
         require(remote.hasValidDeviceId() && remote.verify()) { "Peer identity proof is invalid" }
         return PeerIdentity(remote.deviceId, Base64.getDecoder().decode(remote.publicKeyBase64)).also {
-            connection.bindAuthenticatedPeer(it)
+            connection.bindAuthenticatedPeer(it, remote.capabilities)
         }
     }
 
@@ -37,7 +39,7 @@ class StablePeerAuthenticator(
             deviceId = identity.deviceId,
             publicKeyBase64 = Base64.getEncoder().encodeToString(identity.publicKey.encoded),
             tlsPublicKeyBase64 = Base64.getEncoder().encodeToString(identity.tlsPublicKey.encoded),
-            nonceBase64 = Base64.getEncoder().encodeToString(nonce),
+            nonceBase64 = stablePeerProofNonce(Base64.getEncoder().encodeToString(nonce)),
             signatureBase64 = "",
         )
         return unsigned.copy(signatureBase64 = Base64.getEncoder().encodeToString(identity.sign(unsigned.payload())))

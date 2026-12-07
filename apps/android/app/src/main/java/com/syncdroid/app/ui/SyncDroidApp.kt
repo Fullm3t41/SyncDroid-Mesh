@@ -45,6 +45,26 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.Dp
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -227,7 +247,7 @@ import androidx.core.view.WindowCompat
 import com.syncdroid.shared.update.UpdateState
 import com.syncdroid.shared.update.OutdatedOfflineBundleException
 
-private enum class MainTab(val label: String, val icon: ImageVector) {
+internal enum class MainTab(val label: String, val icon: ImageVector) {
     Sync("Sync", Icons.Rounded.Sync),
     Folders("Folders", Icons.Rounded.Folder),
     Devices("Devices", Icons.Rounded.Devices),
@@ -236,6 +256,145 @@ private enum class MainTab(val label: String, val icon: ImageVector) {
 }
 
 private enum class ConflictReviewAction { KeepLocal, KeepRemote, KeepBoth }
+
+/**
+ * The space a screen has been given. Handhelds are held sideways, so a screen can be wide and
+ * short; phones are narrow and tall. Each screen measures its own space, so the same rules hold
+ * in split-screen and on foldables.
+ */
+internal data class ScreenSpace(val width: Dp, val height: Dp) {
+    /** Sideways. Navigation moves to the side, where it costs width instead of height. */
+    val landscape: Boolean get() = width > height
+
+    /** Too short for a large title and its description above the content. */
+    val short: Boolean get() = height < 600.dp
+
+    /** Sideways with room for two columns, so the lower half of a screen is not a scroll away. */
+    val twoPane: Boolean get() = landscape && width >= 600.dp
+
+    val verticalPadding: Dp get() = if (short) 12.dp else 22.dp
+}
+
+/**
+ * The peers to show as syncing. A sync that finds nothing to do is over in a fraction of a second,
+ * and showing each one makes the Sync heading, the Sync now button and the peer's ring flash. A
+ * peer is shown once its sync has lasted [SYNC_INDICATOR_DELAY_MILLIS], and is dropped the moment
+ * it ends. A sync already running when the screen opens is shown at once.
+ */
+@Composable
+internal fun rememberSettledSyncPeers(active: Set<String>): Set<String> {
+    var settled by remember { mutableStateOf(active) }
+    LaunchedEffect(active) {
+        settled = settled intersect active
+        if (!settled.containsAll(active)) {
+            delay(SYNC_INDICATOR_DELAY_MILLIS)
+            settled = active
+        }
+    }
+    // Intersected here as well, so a finished sync disappears in the same frame it ends.
+    return settled intersect active
+}
+
+internal const val SYNC_INDICATOR_DELAY_MILLIS = 500L
+
+/**
+ * The five main tabs: a bar along the bottom when the window is upright, and a rail down the side
+ * when it is sideways. A bottom bar takes a fifth of the height of a handheld held in landscape.
+ */
+@Composable
+internal fun MainScaffold(
+    selectedTab: MainTab,
+    onTabSelected: (MainTab) -> Unit,
+    showNavigation: Boolean,
+    keyboardVisible: Boolean,
+    content: @Composable (PaddingValues) -> Unit,
+) {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val sideNavigation = showNavigation && ScreenSpace(maxWidth, maxHeight).landscape
+        Row(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+            if (sideNavigation) {
+                NavigationRail(containerColor = MaterialTheme.colorScheme.surface) {
+                    // Scrolls so every tab stays reachable on the smallest handheld screens.
+                    Column(
+                        modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        MainTab.entries.forEach { tab ->
+                            NavigationRailItem(
+                                selected = selectedTab == tab,
+                                onClick = { onTabSelected(tab) },
+                                icon = { Icon(tab.icon, contentDescription = null) },
+                                label = { Text(tab.label) },
+                            )
+                        }
+                    }
+                }
+            }
+            Scaffold(
+                // The rail already sits clear of anything on the start edge.
+                modifier = Modifier.weight(1f).then(
+                    if (sideNavigation) {
+                        Modifier.consumeWindowInsets(
+                            WindowInsets.systemBars.union(WindowInsets.displayCutout).only(WindowInsetsSides.Start),
+                        )
+                    } else Modifier,
+                ),
+                containerColor = MaterialTheme.colorScheme.background,
+                bottomBar = {
+                    if (showNavigation && !sideNavigation && !keyboardVisible) {
+                        NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                            MainTab.entries.forEach { tab ->
+                                NavigationBarItem(
+                                    selected = selectedTab == tab,
+                                    onClick = { onTabSelected(tab) },
+                                    icon = { Icon(tab.icon, contentDescription = null) },
+                                    label = { Text(tab.label) },
+                                )
+                            }
+                        }
+                    }
+                },
+                content = content,
+            )
+        }
+    }
+}
+
+/**
+ * The title of a main tab. With room it is a large title above a line of description; in a short
+ * window both share one row with the screen's action, leaving the height for the content.
+ */
+@Composable
+private fun ScreenHeader(
+    title: String,
+    detail: String,
+    space: ScreenSpace,
+    modifier: Modifier = Modifier,
+    action: (@Composable () -> Unit)? = null,
+) {
+    if (space.short) {
+        Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            // On a small screen a description cut off after two words says nothing, so it is left out.
+            val describe = space.width >= 600.dp
+            Text(title, style = MaterialTheme.typography.headlineSmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = if (describe) Modifier else Modifier.weight(1f))
+            if (describe) {
+                Text(detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            }
+            action?.invoke()
+        }
+    } else {
+        Column(modifier.fillMaxWidth()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(title, style = MaterialTheme.typography.displaySmall, modifier = Modifier.weight(1f))
+                action?.invoke()
+            }
+            Text(detail, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
 
 @Composable
 fun SyncDroidApp(openFoldersRequest: Int = 0) {
@@ -247,6 +406,7 @@ fun SyncDroidApp(openFoldersRequest: Int = 0) {
     val updateState by updateService.state.collectAsState()
     val offlineSeedState by updateService.seedState.collectAsState()
     var offlineBundleOperationInProgress by remember { mutableStateOf(false) }
+    var installUpdateWhenSyncFinishes by remember { mutableStateOf(false) }
     var darkTheme by rememberSaveable {
         mutableStateOf(themePreferenceStore.load(systemDarkTheme))
     }
@@ -307,9 +467,19 @@ fun SyncDroidApp(openFoldersRequest: Int = 0) {
     val syncStatusStore = remember(context) { SyncStatusStore(context) }
     val syncServiceSnapshot by SyncServiceController.snapshot.collectAsState()
     val storageWarning = syncServiceSnapshot.storageWarning
+    LaunchedEffect(installUpdateWhenSyncFinishes, syncServiceSnapshot.activePeerIds.isEmpty(), updateState) {
+        if (!installUpdateWhenSyncFinishes) return@LaunchedEffect
+        val ready = updateState as? UpdateState.Ready
+        if (ready == null) {
+            installUpdateWhenSyncFinishes = false
+        } else if (syncServiceSnapshot.activePeerIds.isEmpty()) {
+            installUpdateWhenSyncFinishes = false
+            openUpdateInstaller(context, ready)
+        }
+    }
     var dismissedStorageWarningKey by rememberSaveable { mutableStateOf<String?>(null) }
     val appInForeground by SyncServiceController.appInForeground.collectAsState()
-    val activeSyncPeerIds = syncServiceSnapshot.activePeerIds
+    val activeSyncPeerIds = rememberSettledSyncPeers(syncServiceSnapshot.activePeerIds)
     val onlinePeerIds = syncServiceSnapshot.onlinePeerIds
     val lastSuccessfulSyncMillis = remember(syncStatusStore, syncServiceSnapshot.syncRevision) {
         syncStatusStore.lastSuccessfulSyncMillis()
@@ -885,22 +1055,11 @@ fun SyncDroidApp(openFoldersRequest: Int = 0) {
             }
         }
         Box(Modifier.fillMaxSize()) {
-            Scaffold(
-                containerColor = MaterialTheme.colorScheme.background,
-                bottomBar = {
-                if (!imeVisible && !showPowerSettings && !showWifiRules && !showCloudSettings && !showFileHistory && !showPairing && folderSettingsId == null && openFolderContentsId == null && !showFileManager && pendingSystemUri == null) {
-                    NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
-                        MainTab.entries.forEach { tab ->
-                            NavigationBarItem(
-                                selected = selectedTab == tab,
-                                onClick = { selectedTab = tab },
-                                icon = { Icon(tab.icon, contentDescription = null) },
-                                label = { Text(tab.label) },
-                            )
-                        }
-                    }
-                }
-                },
+            MainScaffold(
+                selectedTab = selectedTab,
+                onTabSelected = { selectedTab = it },
+                showNavigation = !showPowerSettings && !showWifiRules && !showCloudSettings && !showFileHistory && !showPairing && folderSettingsId == null && openFolderContentsId == null && !showFileManager && pendingSystemUri == null,
+                keyboardVisible = imeVisible,
             ) { scaffoldPadding ->
             if (showPowerSettings) {
                 PowerSettingsScreen(
@@ -1214,14 +1373,17 @@ fun SyncDroidApp(openFoldersRequest: Int = 0) {
                         onUpdateAction = {
                             when (val current = updateState) {
                                 is UpdateState.Available -> scope.launch { updateService.downloadUpdate() }
-                                is UpdateState.Ready -> AndroidUpdateInstaller.install(context, current.installer)
-                                    .onFailure {
-                                        Toast.makeText(
-                                            context,
-                                            it.message ?: "Could not open the Android installer",
-                                            Toast.LENGTH_LONG,
-                                        ).show()
-                                    }
+                                // Android stops the app to install it, which would cut off a sync in progress.
+                                is UpdateState.Ready -> if (syncServiceSnapshot.activePeerIds.isEmpty()) {
+                                    openUpdateInstaller(context, current)
+                                } else if (!installUpdateWhenSyncFinishes) {
+                                    installUpdateWhenSyncFinishes = true
+                                    Toast.makeText(
+                                        context,
+                                        "The update will open when the current sync finishes.",
+                                        Toast.LENGTH_LONG,
+                                    ).show()
+                                } else Unit
                                 is UpdateState.Failed -> scope.launch {
                                     if (current.updateStillAvailable) updateService.downloadUpdate()
                                     else updateService.checkForUpdate()
@@ -1383,7 +1545,7 @@ private fun StorageSyncWarningDialog(
             Text(if (isLowStorage) "Low storage before sync" else "Storage is full")
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
                     if (isLowStorage) {
                         "One or more sync destinations have less than the smaller of 10 GB or 5% of their total capacity available. SyncDroid-Mesh has paused before transferring files."
@@ -1443,7 +1605,7 @@ private fun StorageSyncWarningDialog(
 }
 
 @Composable
-private fun ConflictReviewDialog(
+internal fun ConflictReviewDialog(
     details: ConflictVersionDetails?,
     remainingCount: Int,
     localDeviceName: String,
@@ -1458,8 +1620,13 @@ private fun ConflictReviewDialog(
     val remoteDeviceName = details?.remote?.let { remote ->
         deviceNames[remote.deviceId] ?: remote.deviceId.take(8)
     }.orEmpty()
+    // Sideways there is no height for two stacked versions above four stacked buttons: the versions
+    // go side by side and the buttons two to a row, and whatever still does not fit scrolls.
+    val sideways = LocalConfiguration.current.let { it.screenWidthDp > it.screenHeightDp && it.screenHeightDp < 600 }
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = if (sideways) Modifier.widthIn(max = 640.dp) else Modifier,
+        properties = DialogProperties(usePlatformDefaultWidth = !sideways),
         title = {
             Column {
                 Text("Review file conflict")
@@ -1474,29 +1641,44 @@ private fun ConflictReviewDialog(
             if (details == null) {
                 Text("Loading both versions…")
             } else {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
                         details.local.relativePath,
                         style = MaterialTheme.typography.titleMedium,
                     )
-                    ConflictVersionCard(
-                        title = "On $localDeviceName",
-                        editorName = deviceNames[details.local.originDeviceId]
-                            ?: details.local.originDeviceId.take(8),
-                        sizeBytes = details.local.sizeBytes,
-                        modifiedAtMillis = details.local.modifiedAtMillis,
-                        sha256 = details.local.contentSha256,
-                        deleted = details.local.deleted,
-                    )
-                    ConflictVersionCard(
-                        title = "From $remoteDeviceName",
-                        editorName = deviceNames[details.remote.originDeviceId]
-                            ?: details.remote.originDeviceId.ifBlank { details.remote.deviceId }.take(8),
-                        sizeBytes = details.remote.sizeBytes,
-                        modifiedAtMillis = details.remote.modifiedAtMillis,
-                        sha256 = details.remote.contentSha256,
-                        deleted = details.remote.deleted,
-                    )
+                    val local: @Composable (Modifier) -> Unit = { cardModifier ->
+                        ConflictVersionCard(
+                            title = "On $localDeviceName",
+                            editorName = deviceNames[details.local.originDeviceId]
+                                ?: details.local.originDeviceId.take(8),
+                            sizeBytes = details.local.sizeBytes,
+                            modifiedAtMillis = details.local.modifiedAtMillis,
+                            sha256 = details.local.contentSha256,
+                            deleted = details.local.deleted,
+                            modifier = cardModifier,
+                        )
+                    }
+                    val remote: @Composable (Modifier) -> Unit = { cardModifier ->
+                        ConflictVersionCard(
+                            title = "From $remoteDeviceName",
+                            editorName = deviceNames[details.remote.originDeviceId]
+                                ?: details.remote.originDeviceId.ifBlank { details.remote.deviceId }.take(8),
+                            sizeBytes = details.remote.sizeBytes,
+                            modifiedAtMillis = details.remote.modifiedAtMillis,
+                            sha256 = details.remote.contentSha256,
+                            deleted = details.remote.deleted,
+                            modifier = cardModifier,
+                        )
+                    }
+                    if (sideways) {
+                        Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            local(Modifier.weight(1f).fillMaxHeight())
+                            remote(Modifier.weight(1f).fillMaxHeight())
+                        }
+                    } else {
+                        local(Modifier.fillMaxWidth())
+                        remote(Modifier.fillMaxWidth())
+                    }
                     Text(
                         "Keep both preserves this device's copy as ${details.suggestedRenamedPath}. The selected remote copy returns to the original filename when that device is available.",
                         style = MaterialTheme.typography.bodySmall,
@@ -1509,30 +1691,56 @@ private fun ConflictReviewDialog(
             }
         },
         confirmButton = {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+            val keepLocal: @Composable (Modifier) -> Unit = { buttonModifier ->
                 Button(
                     onClick = onKeepLocal,
                     enabled = details != null && !resolving,
-                    modifier = Modifier.fillMaxWidth(),
-                ) { Text("Keep this device's version") }
+                    modifier = buttonModifier,
+                ) { Text("Keep this device's version", textAlign = TextAlign.Center) }
+            }
+            val keepRemote: @Composable (Modifier) -> Unit = { buttonModifier ->
                 OutlinedButton(
                     onClick = onKeepRemote,
                     enabled = details != null && !resolving,
-                    modifier = Modifier.fillMaxWidth(),
-                ) { Text(if (remoteDeviceName.isEmpty()) "Keep other version" else "Keep $remoteDeviceName version") }
+                    modifier = buttonModifier,
+                ) {
+                    Text(if (remoteDeviceName.isEmpty()) "Keep other version" else "Keep $remoteDeviceName version",
+                        textAlign = TextAlign.Center)
+                }
+            }
+            val keepBoth: @Composable (Modifier) -> Unit = { buttonModifier ->
                 OutlinedButton(
                     onClick = onKeepBoth,
                     enabled = details?.local?.deleted == false && !resolving,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = buttonModifier,
                 ) { Text(if (resolving) "Resolving…" else "Keep both") }
+            }
+            val later: @Composable (Modifier) -> Unit = { buttonModifier ->
                 TextButton(
                     onClick = onDismiss,
                     enabled = !resolving,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = buttonModifier,
                 ) { Text("Review later") }
+            }
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(if (sideways) 4.dp else 8.dp),
+            ) {
+                if (sideways) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        keepLocal(Modifier.weight(1f))
+                        keepRemote(Modifier.weight(1f))
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        later(Modifier.weight(1f))
+                        keepBoth(Modifier.weight(1f))
+                    }
+                } else {
+                    keepLocal(Modifier.fillMaxWidth())
+                    keepRemote(Modifier.fillMaxWidth())
+                    keepBoth(Modifier.fillMaxWidth())
+                    later(Modifier.fillMaxWidth())
+                }
             }
         },
     )
@@ -1546,9 +1754,10 @@ private fun ConflictVersionCard(
     modifiedAtMillis: Long,
     sha256: String,
     deleted: Boolean,
+    modifier: Modifier = Modifier,
 ) {
     Surface(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier,
         color = MaterialTheme.colorScheme.surfaceVariant,
         shape = RoundedCornerShape(14.dp),
     ) {
@@ -1613,7 +1822,7 @@ private fun WifiNetworkSuggestionBanner(
 }
 
 @Composable
-private fun ChatScreen(
+internal fun ChatScreen(
     messages: List<ChatMessageEntity>,
     currentDeviceId: String,
     deviceNames: Map<String, String>,
@@ -1645,9 +1854,25 @@ private fun ChatScreen(
         }
     }
 
-    Box(modifier.fillMaxSize().imePadding()) {
+    BoxWithConstraints(modifier.fillMaxSize().imePadding()) {
+      val space = ScreenSpace(maxWidth, maxHeight)
+      val short = space.short
       Column(Modifier.fillMaxSize()) {
-        Column(Modifier.padding(horizontal = 20.dp, vertical = 18.dp)) {
+        if (short) {
+            // Sideways, or with the keyboard open, the messages need the height more than the title does.
+            Row(Modifier.padding(horizontal = 20.dp, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text("Mesh chat", style = MaterialTheme.typography.titleLarge, maxLines = 1)
+                if (space.width >= 600.dp) Text(
+                    "Private group chat for trusted devices on this mesh",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        } else Column(Modifier.padding(horizontal = 20.dp, vertical = 18.dp)) {
             Text("Mesh chat", style = MaterialTheme.typography.headlineMedium)
             Spacer(Modifier.height(4.dp))
             Text(
@@ -1715,7 +1940,7 @@ private fun ChatScreen(
             shadowElevation = 5.dp,
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = if (short) 6.dp else 12.dp),
                 verticalAlignment = Alignment.Bottom,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -1893,6 +2118,12 @@ private fun chatAttachmentSummary(sizeBytes: Long, expiresAtMillis: Long): Strin
     return "$size · $retention"
 }
 
+private fun openUpdateInstaller(context: Context, update: UpdateState.Ready) {
+    AndroidUpdateInstaller.install(context, update.installer).onFailure {
+        Toast.makeText(context, it.message ?: "Could not open the Android installer", Toast.LENGTH_LONG).show()
+    }
+}
+
 private fun openChatAttachment(
     context: Context,
     store: ChatAttachmentStore,
@@ -1937,14 +2168,13 @@ internal fun SyncScreen(
         .sortedByDescending { it.meshFolderId in liveFolders }
     val configuredIds = configured.mapTo(mutableSetOf()) { it.meshFolderId }
     val deviceNames = peers.associate { it.deviceId to it.name }
-    LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 22.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
-        item {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
-                Text(statusText, style = MaterialTheme.typography.displaySmall, modifier = Modifier.weight(1f))
+    BoxWithConstraints(modifier.fillMaxSize()) {
+        val space = ScreenSpace(maxWidth, maxHeight)
+        val header: @Composable () -> Unit = {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = if (space.short) Alignment.CenterVertically else Alignment.Top) {
+                Text(statusText, modifier = Modifier.weight(1f),
+                    style = if (space.short) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.displaySmall)
                 Button(onClick = onSyncNow, enabled = syncAllowed && fileTransfers.isEmpty() && peers.none { it.syncing },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.primaryContainer,
@@ -1958,64 +2188,110 @@ internal fun SyncScreen(
                 }
             }
         }
-        item { LocalMeshHeader(syncAllowed, wifiGateEnabled, currentSsid, peers.count { it.online }) }
-        if (peers.isEmpty()) {
-            item {
-                Surface(color = MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(20.dp)) {
-                    Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("Connect another device", style = MaterialTheme.typography.titleMedium)
-                        Text("Open SyncDroid-Mesh, SyncTosh or SyncDows on your other device, then pair them using a six-digit code.")
-                        Button(onClick = onPairDevice) { Text("Pair a device") }
+        val meshStatus: LazyListScope.() -> Unit = {
+            item { LocalMeshHeader(syncAllowed, wifiGateEnabled, currentSsid, peers.count { it.online }) }
+            if (peers.isEmpty()) {
+                item {
+                    Surface(color = MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(20.dp)) {
+                        Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("Connect another device", style = MaterialTheme.typography.titleMedium)
+                            Text("Open SyncDroid-Mesh, SyncTosh or SyncDows on your other device, then pair them using a six-digit code.")
+                            Button(onClick = onPairDevice) { Text("Pair a device") }
+                        }
                     }
                 }
             }
         }
-        item {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                MetricCard(peers.count { it.online }.toString(), "online", Modifier.weight(1f))
-                MetricCard(folders.size.toString(), "folders", Modifier.weight(1f))
-                MetricCard(
-                    reviewCount.toString(),
-                    "needs review",
-                    Modifier.weight(1f),
-                    alert = reviewCount > 0,
-                    onClick = onReviewConflicts.takeIf { reviewCount > 0 },
+        val metrics: LazyListScope.() -> Unit = {
+            item {
+                Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    MetricCard(peers.count { it.online }.toString(), "online", Modifier.weight(1f).fillMaxHeight(), compact = space.short)
+                    MetricCard(folders.size.toString(), "folders", Modifier.weight(1f).fillMaxHeight(), compact = space.short)
+                    MetricCard(
+                        reviewCount.toString(),
+                        "needs review",
+                        Modifier.weight(1f).fillMaxHeight(),
+                        alert = reviewCount > 0,
+                        onClick = onReviewConflicts.takeIf { reviewCount > 0 },
+                        compact = space.short,
+                    )
+                }
+            }
+        }
+        val mesh: LazyListScope.() -> Unit = {
+            item {
+                LocalMesh(
+                    currentDevice = currentDeviceName,
+                    peers = peers,
+                    onCurrentDeviceLongPress = onRenameCurrentDevice,
                 )
             }
         }
-        item {
-            LocalMesh(
-                currentDevice = currentDeviceName,
-                peers = peers,
-                onCurrentDeviceLongPress = onRenameCurrentDevice,
-            )
-        }
-        fileTransfers.filterValues { it.folderId !in configuredIds }.forEach { (peerId, transfer) ->
-            item(key = "transfer:$peerId") {
-                FileTransferCard(transfer, deviceNames[peerId] ?: peerId.take(8),
-                    if (transfer.folderId == null) "Chat attachments" else "Shared folder")
+        val activity: LazyListScope.() -> Unit = {
+            fileTransfers.filterValues { it.folderId !in configuredIds }.forEach { (peerId, transfer) ->
+                item(key = "transfer:$peerId") {
+                    FileTransferCard(transfer, deviceNames[peerId] ?: peerId.take(8),
+                        if (transfer.folderId == null) "Chat attachments" else "Shared folder")
+                }
+            }
+            if (configured.isNotEmpty()) {
+                item { SectionLabel("ACTIVE FOLDERS") }
+                items(configured, key = { it.meshFolderId }) { folder ->
+                    Surface(color = MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(15.dp)) {
+                        Column(Modifier.fillMaxWidth().padding(horizontal = 15.dp, vertical = 13.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Rounded.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                Spacer(Modifier.width(11.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(folder.game, style = MaterialTheme.typography.titleMedium)
+                                    Text(folder.updatedOn, style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                            FolderLiveTransfers(folder.meshFolderId, fileTransfers, deviceNames)
+                        }
+                    }
+                }
+            } else if (folders.isEmpty()) {
+                item { EmptyStateCard("No folders yet", "Add a folder to start building this mesh.") }
             }
         }
-        if (configured.isNotEmpty()) {
-            item { SectionLabel("ACTIVE FOLDERS") }
-            items(configured, key = { it.meshFolderId }) { folder ->
-                Surface(color = MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(15.dp)) {
-                    Column(Modifier.fillMaxWidth().padding(horizontal = 15.dp, vertical = 13.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Rounded.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                            Spacer(Modifier.width(11.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(folder.game, style = MaterialTheme.typography.titleMedium)
-                                Text(folder.updatedOn, style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        }
-                        FolderLiveTransfers(folder.meshFolderId, fileTransfers, deviceNames)
+        if (space.twoPane) {
+            // Sideways there is no room to stack everything: the mesh keeps the left half and the
+            // folders the right, each scrolling on its own, with the status and action above both.
+            Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
+                Box(Modifier.padding(top = space.verticalPadding, bottom = 12.dp)) { header() }
+                Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    LazyColumn(
+                        modifier = Modifier.weight(1f).fillMaxHeight().testTag("sync-mesh-pane"),
+                        contentPadding = PaddingValues(bottom = space.verticalPadding),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        meshStatus()
+                        mesh()
+                    }
+                    LazyColumn(
+                        modifier = Modifier.weight(1f).fillMaxHeight().testTag("sync-folders-pane"),
+                        contentPadding = PaddingValues(bottom = space.verticalPadding),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        metrics()
+                        activity()
                     }
                 }
             }
-        } else if (folders.isEmpty()) {
-            item { EmptyStateCard("No folders yet", "Add a folder to start building this mesh.") }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = space.verticalPadding),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                item { header() }
+                meshStatus()
+                metrics()
+                mesh()
+                activity()
+            }
         }
     }
 }
@@ -2066,6 +2342,7 @@ private fun MetricCard(
     modifier: Modifier = Modifier,
     alert: Boolean = false,
     onClick: (() -> Unit)? = null,
+    compact: Boolean = false,
 ) {
     Card(
         modifier = if (onClick == null) modifier else modifier.clickable(onClick = onClick),
@@ -2074,10 +2351,10 @@ private fun MetricCard(
             containerColor = if (alert) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surface,
         ),
     ) {
-        Column(Modifier.padding(14.dp)) {
+        Column(Modifier.padding(horizontal = 14.dp, vertical = if (compact) 8.dp else 14.dp)) {
             Text(
                 value,
-                style = MaterialTheme.typography.headlineMedium,
+                style = if (compact) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineMedium,
                 color = if (alert) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
             )
             Text(
@@ -2107,28 +2384,9 @@ internal fun FoldersScreen(
     modifier: Modifier = Modifier,
 ) {
     val expanded = remember { mutableStateMapOf<String, Boolean>() }
-    LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 22.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        item {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Folders", style = MaterialTheme.typography.displaySmall, modifier = Modifier.weight(1f))
-                Button(onClick = onAddFolder) {
-                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Add")
-                }
-            }
-            Text(
-                "Expand a folder for recent transfers and settings.",
-                style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.height(8.dp))
-        }
-        items(folders.sortedByDescending { it.meshFolderId in activeFolders }, key = { it.meshFolderId }) { save ->
+    val ordered = folders.sortedByDescending { it.meshFolderId in activeFolders }
+    val card: @Composable (SaveFolder, Modifier) -> Unit = { save, cardModifier ->
+        Box(cardModifier) {
             SaveCard(
                 save = save,
                 liveDetails = { liveDetails(save) },
@@ -2155,8 +2413,38 @@ internal fun FoldersScreen(
                 onReviewConflicts = { onReviewConflicts(save) },
             )
         }
-        if (folders.isEmpty()) {
-            item { EmptyStateCard("No folders configured", "Add a local folder, or pair another device to receive mesh folders.") }
+    }
+    BoxWithConstraints(modifier.fillMaxSize()) {
+        val space = ScreenSpace(maxWidth, maxHeight)
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = space.verticalPadding),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item {
+                ScreenHeader("Folders", "Expand a folder for recent transfers and settings.", space) {
+                    Button(onClick = onAddFolder) {
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Add")
+                    }
+                }
+                if (!space.short) Spacer(Modifier.height(8.dp))
+            }
+            if (space.twoPane) {
+                // Two folders to a row, so a sideways screen shows twice as many before scrolling.
+                items(ordered.chunked(2), key = { row -> row.joinToString("|") { it.meshFolderId } }) { row ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
+                        row.forEach { save -> card(save, Modifier.weight(1f)) }
+                        if (row.size == 1) Spacer(Modifier.weight(1f))
+                    }
+                }
+            } else {
+                items(ordered, key = { it.meshFolderId }) { save -> card(save, Modifier) }
+            }
+            if (folders.isEmpty()) {
+                item { EmptyStateCard("No folders configured", "Add a local folder, or pair another device to receive mesh folders.") }
+            }
         }
     }
 }
@@ -2267,7 +2555,7 @@ private fun FolderSettingsScreen(
 }
 
 @Composable
-private fun DevicesScreen(
+internal fun DevicesScreen(
     localDeviceName: String,
     devices: List<PeerDevice>,
     onPairDevice: () -> Unit,
@@ -2278,55 +2566,76 @@ private fun DevicesScreen(
 ) {
     var devicePendingRemoval by remember { mutableStateOf<PeerDevice?>(null) }
     var showLeaveConfirmation by rememberSaveable { mutableStateOf(false) }
-    LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 22.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
-        item {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Your mesh", style = MaterialTheme.typography.displaySmall, modifier = Modifier.weight(1f))
+    BoxWithConstraints(modifier.fillMaxSize()) {
+        val space = ScreenSpace(maxWidth, maxHeight)
+        val header: @Composable () -> Unit = {
+            ScreenHeader("Your mesh", "Every device is an equal peer. This view centres the device in your hand.", space) {
                 Button(onClick = onPairDevice) {
                     Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Pair")
                 }
             }
-            Text(
-                "Every device is an equal peer. This view centres the device in your hand.",
-                style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
         }
-        item {
-            LocalMesh(
-                currentDevice = localDeviceName,
-                peers = devices,
-            )
-        }
-        items(devices, key = PeerDevice::deviceId) { device ->
-            SwipeableDeviceRow(
-                device = device,
-                onDelete = { devicePendingRemoval = device },
-            )
-        }
-        if (devices.isEmpty()) item { EmptyStateCard("No paired devices", "Use a six-digit code from a device already in the mesh.") }
-        item {
-            Spacer(Modifier.height(6.dp))
-            OutlinedButton(
-                onClick = { showLeaveConfirmation = true },
-                enabled = !leavingMesh,
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(if (leavingMesh) "Leaving mesh…" else "Leave mesh")
+        val mesh: LazyListScope.() -> Unit = {
+            item {
+                LocalMesh(
+                    currentDevice = localDeviceName,
+                    peers = devices,
+                )
             }
-            Text(
-                "Leaving removes this device from the shared mesh. Your local files are not deleted.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 8.dp),
-            )
+        }
+        val deviceList: LazyListScope.() -> Unit = {
+            items(devices, key = PeerDevice::deviceId) { device ->
+                SwipeableDeviceRow(
+                    device = device,
+                    onDelete = { devicePendingRemoval = device },
+                )
+            }
+            if (devices.isEmpty()) item { EmptyStateCard("No paired devices", "Use a six-digit code from a device already in the mesh.") }
+            item {
+                Spacer(Modifier.height(6.dp))
+                OutlinedButton(
+                    onClick = { showLeaveConfirmation = true },
+                    enabled = !leavingMesh,
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(if (leavingMesh) "Leaving mesh…" else "Leave mesh")
+                }
+                Text(
+                    "Leaving removes this device from the shared mesh. Your local files are not deleted.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
+            }
+        }
+        if (space.twoPane) {
+            Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
+                Box(Modifier.padding(top = space.verticalPadding, bottom = 12.dp)) { header() }
+                Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    LazyColumn(
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                        contentPadding = PaddingValues(bottom = space.verticalPadding),
+                    ) { mesh() }
+                    LazyColumn(
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                        contentPadding = PaddingValues(bottom = space.verticalPadding),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) { deviceList() }
+                }
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = space.verticalPadding),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                item { header() }
+                mesh()
+                deviceList()
+            }
         }
     }
 
@@ -2435,7 +2744,6 @@ internal fun PairingScreen(
     var meshNameDraft by rememberSaveable(currentMeshName) { mutableStateOf(currentMeshName) }
     val pairingListState = rememberLazyListState()
     val pairingScope = rememberCoroutineScope()
-    val joinItemIndex = if (canStartNewMesh) 3 else 2
     val focusedJoinScrollOffset = with(LocalDensity.current) { 48.dp.roundToPx() }
     var pairingClockMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
     val joinLockRemainingMillis = (joinLockedUntilMillis - pairingClockMillis).coerceAtLeast(0L)
@@ -2446,7 +2754,97 @@ internal fun PairingScreen(
         }
         pairingClockMillis = System.currentTimeMillis()
     }
-    Column(modifier.fillMaxSize()) {
+    BoxWithConstraints(modifier.fillMaxSize()) {
+    val twoPane = ScreenSpace(maxWidth, maxHeight).twoPane
+    val addDevice: @Composable () -> Unit = {
+        SectionLabel("ADD A DEVICE TO THIS MESH")
+        Spacer(Modifier.height(8.dp))
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            color = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(20.dp),
+        ) {
+            Column(
+                modifier = Modifier.padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text("Enter this code on the new device", style = MaterialTheme.typography.bodyLarge)
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    offer?.takeUnless { it.isExpired(pairingClockMillis) }?.code?.chunked(3)?.joinToString("  ") ?: "— — —  — — —",
+                    style = MaterialTheme.typography.displayMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    when {
+                        offer == null -> "Preparing a pairing code…"
+                        offer.isExpired(pairingClockMillis) -> "Code expired. Generate a new code to continue."
+                        else -> "Expires in ${formatLockout(offer.expiresAtMillis - pairingClockMillis)}"
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(10.dp))
+                TextButton(onClick = onRegenerate, enabled = !busy) { Text("Generate a new code") }
+            }
+        }
+    }
+    val joinMesh: @Composable () -> Unit = {
+        SectionLabel("JOIN AN EXISTING MESH")
+        Spacer(Modifier.height(8.dp))
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            color = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(20.dp),
+        ) {
+            Column(Modifier.padding(18.dp)) {
+                SixDigitCodeField(
+                    value = joinCode,
+                    enabled = !busy,
+                    onValueChange = { value ->
+                        joinCode = value.filter(Char::isDigit).take(6)
+                    },
+                    onFocusChanged = { focused ->
+                        if (focused) {
+                            pairingScope.launch {
+                                delay(150)
+                                pairingListState.animateScrollToItem(
+                                    // The item holding the code boxes: after the introduction, the
+                                    // optional new-mesh card and, when stacked, the code to show.
+                                    index = 1 + (if (canStartNewMesh) 1 else 0) + (if (twoPane) 0 else 1),
+                                    scrollOffset = focusedJoinScrollOffset,
+                                )
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = { onJoin(joinCode) },
+                    enabled = joinCode.length == 6 && joinLockRemainingMillis == 0L && !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(if (busy) "Finding device…" else "Find existing device")
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    if (joinLockRemainingMillis > 0L) {
+                        "Too many incorrect codes · try again in ${formatLockout(joinLockRemainingMillis)}"
+                    } else {
+                        "$joinAttemptsRemaining attempts remaining."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                status?.let {
+                    Spacer(Modifier.height(10.dp))
+                    Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+                }
+            }
+        }
+    }
+    Column(Modifier.fillMaxSize()) {
         TopAppBar(
             title = { Text("Pair a device") },
             navigationIcon = {
@@ -2500,93 +2898,20 @@ internal fun PairingScreen(
                     }
                 }
             }
-            item {
-                SectionLabel("ADD A DEVICE TO THIS MESH")
-                Spacer(Modifier.height(8.dp))
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    color = MaterialTheme.colorScheme.surface,
-                    shape = RoundedCornerShape(20.dp),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(20.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Text("Enter this code on the new device", style = MaterialTheme.typography.bodyLarge)
-                        Spacer(Modifier.height(12.dp))
-                        Text(
-                            offer?.takeUnless { it.isExpired(pairingClockMillis) }?.code?.chunked(3)?.joinToString("  ") ?: "— — —  — — —",
-                            style = MaterialTheme.typography.displayMedium,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            when {
-                                offer == null -> "Preparing a pairing code…"
-                                offer.isExpired(pairingClockMillis) -> "Code expired. Generate a new code to continue."
-                                else -> "Expires in ${formatLockout(offer.expiresAtMillis - pairingClockMillis)}"
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Spacer(Modifier.height(10.dp))
-                        TextButton(onClick = onRegenerate, enabled = !busy) { Text("Generate a new code") }
+            if (twoPane) {
+                // Sideways, the code to show and the code to enter sit side by side, so neither is a scroll away.
+                item {
+                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.Top) {
+                        Column(Modifier.weight(1f)) { addDevice() }
+                        Column(Modifier.weight(1f)) { joinMesh() }
                     }
                 }
-            }
-            item {
-                SectionLabel("JOIN AN EXISTING MESH")
-                Spacer(Modifier.height(8.dp))
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    color = MaterialTheme.colorScheme.surface,
-                    shape = RoundedCornerShape(20.dp),
-                ) {
-                    Column(Modifier.padding(18.dp)) {
-                        SixDigitCodeField(
-                            value = joinCode,
-                            enabled = !busy,
-                            onValueChange = { value ->
-                                joinCode = value.filter(Char::isDigit).take(6)
-                            },
-                            onFocusChanged = { focused ->
-                                if (focused) {
-                                    pairingScope.launch {
-                                        delay(150)
-                                        pairingListState.animateScrollToItem(
-                                            index = joinItemIndex,
-                                            scrollOffset = focusedJoinScrollOffset,
-                                        )
-                                    }
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        Spacer(Modifier.height(10.dp))
-                        Button(
-                            onClick = { onJoin(joinCode) },
-                            enabled = joinCode.length == 6 && joinLockRemainingMillis == 0L && !busy,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(if (busy) "Finding device…" else "Find existing device")
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            if (joinLockRemainingMillis > 0L) {
-                                "Too many incorrect codes · try again in ${formatLockout(joinLockRemainingMillis)}"
-                            } else {
-                                "$joinAttemptsRemaining attempts remaining."
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        status?.let {
-                            Spacer(Modifier.height(10.dp))
-                            Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
-                        }
-                    }
-                }
+            } else {
+                item { addDevice() }
+                item { joinMesh() }
             }
         }
+    }
     }
     if (showStartMeshDialog) {
         AlertDialog(
@@ -2740,7 +3065,7 @@ private fun DeviceRow(device: PeerDevice) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun FileHistoryScreen(
+internal fun FileHistoryScreen(
     events: List<ActivityEventEntity>,
     folderNames: Map<String, String>,
     deviceNames: Map<String, String>,
@@ -2763,6 +3088,7 @@ private fun FileHistoryScreen(
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
                     }
                 },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
             )
         },
     ) { padding ->
@@ -2878,7 +3204,9 @@ private fun FileHistoryScreen(
                                             Text(if (recoveringEventId == event.eventId) "Recovering…" else "Recover")
                                         }
                                     }
-                                    (event.recoverableUntilMillis ?: 0L) <= nowMillis -> Text(
+                                    // A deletion made on this device never had a recovery copy: only one that
+                                    // had a window can have run out of it.
+                                    event.recoverableUntilMillis?.let { it <= nowMillis } == true -> Text(
                                         "30-day recovery window expired",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2911,7 +3239,7 @@ private fun formatHistoryDate(timestamp: Long): String =
     SimpleDateFormat("d MMM yyyy, HH:mm", Locale.getDefault()).format(Date(timestamp))
 
 @Composable
-private fun SettingsScreen(
+internal fun SettingsScreen(
     updateState: UpdateState,
     offlineSeedState: com.syncdroid.shared.update.OfflineSeedState,
     onUpdateAction: () -> Unit,
@@ -2933,15 +3261,14 @@ private fun SettingsScreen(
     var offlineUpdateImportUnlocked by remember {
         mutableStateOf(advancedSettings.getBoolean("offline_update_import_unlocked", false))
     }
+    BoxWithConstraints(modifier.fillMaxSize()) {
+    val space = ScreenSpace(maxWidth, maxHeight)
     LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 22.dp),
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 20.dp, vertical = space.verticalPadding),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        item {
-            Text("Settings", style = MaterialTheme.typography.displaySmall)
-            Text("Shape how SyncDroid-Mesh behaves on this device.", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
+        item { ScreenHeader("Settings", "Shape how SyncDroid-Mesh behaves on this device.", space) }
         item {
             SettingsCard {
                 SettingsSwitchRow(
@@ -3027,6 +3354,7 @@ private fun SettingsScreen(
                 }
             }
         }
+    }
     }
 }
 
@@ -3217,7 +3545,7 @@ private fun CloudScopeRow(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PowerSettingsScreen(
+internal fun PowerSettingsScreen(
     onBack: () -> Unit,
     wifiPolicy: WifiSyncPolicy,
     discoveryPolicy: DiscoveryPolicy,
@@ -3422,9 +3750,11 @@ private fun IntervalButton(
         contentColor = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
         shape = RoundedCornerShape(14.dp),
     ) {
-        Column(
+        // The tick sits beside the label: above it, the chosen button stood taller than its row.
+        Row(
             modifier = Modifier.padding(vertical = 12.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
+            horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             if (selected) Icon(Icons.Rounded.Check, null, modifier = Modifier.size(15.dp))
             Text(intervalButtonLabel(minutes), style = MaterialTheme.typography.labelLarge)
@@ -3453,9 +3783,10 @@ private fun WindowButton(
         contentColor = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
         shape = RoundedCornerShape(14.dp),
     ) {
-        Column(
+        Row(
             modifier = Modifier.padding(vertical = 12.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
+            horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             if (selected) Icon(Icons.Rounded.Check, null, modifier = Modifier.size(15.dp))
             Text(if (seconds < 60) "${seconds}s" else "${seconds / 60} min", style = MaterialTheme.typography.labelLarge)
@@ -3520,6 +3851,7 @@ private fun SettingsActionRow(
             Text(detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (showChevron) {
+            Spacer(Modifier.width(12.dp))
             Text("›", style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }

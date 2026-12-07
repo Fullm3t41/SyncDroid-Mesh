@@ -21,10 +21,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import com.syncdroid.shared.diagnostics.SyncLog
+import com.syncdroid.shared.sync.withSessionKeepAlive
 import com.syncdroid.shared.protocol.PairingCompletionMessage
 
 data class PeerTlsIdentity(val publicKeySpki: ByteArray)
@@ -88,6 +91,11 @@ class AuthenticatedPeerConnection internal constructor(
 ) : Closeable {
     private val closed = AtomicBoolean(false)
     private val lastActivityMillis = AtomicLong(System.currentTimeMillis())
+    private val lastSentAtMillis = AtomicLong(System.currentTimeMillis())
+
+    /** Whether the peer skips empty frames. Versions before keep-alives fail the sync on one. */
+    @Volatile
+    internal var peerSupportsKeepAlive: Boolean = false
     val peerTlsIdentity: PeerTlsIdentity by lazy {
         val certificate = socket.session.peerCertificates.singleOrNull() as? X509Certificate
             ?: throw CertificateException("Peer must present one certificate")
@@ -101,13 +109,31 @@ class AuthenticatedPeerConnection internal constructor(
         markActivity()
         synchronized(output) { output.writeInt(message.size); output.write(message); output.flush() }
         markActivity()
+        lastSentAtMillis.set(System.currentTimeMillis())
     }
 
     suspend fun receive(): ByteArray = withContext(Dispatchers.IO) {
+        var message: ByteArray? = null
+        while (message == null) {
+            markActivity()
+            val size = input.readInt().also { require(it in 0..MAX_MESSAGE_BYTES) }
+            // An empty frame is a keep-alive: the peer is busy scanning or writing and has nothing
+            // to say yet. No real message is empty. Reading it restarts the inactivity limit.
+            if (size > 0) message = ByteArray(size).also(input::readFully)
+        }
         markActivity()
-        val size = input.readInt().also { require(it in 0..MAX_MESSAGE_BYTES) }
-        ByteArray(size).also(input::readFully).also { markActivity() }
+        message
     }
+
+    internal suspend fun sendKeepAlive() = withContext(Dispatchers.IO) {
+        synchronized(output) { output.writeInt(0); output.flush() }
+        markActivity()
+        lastSentAtMillis.set(System.currentTimeMillis())
+    }
+
+    /** Runs a sync, telling the peer every so often that slow local work is still moving. */
+    internal suspend fun <T> keepingAlive(block: suspend () -> T): T =
+        withSessionKeepAlive(peerSupportsKeepAlive, lastSentAtMillis::get, ::sendKeepAlive, block = block)
 
     /** Discards incoming messages until the peer hangs up or [timeoutMillis] passes. */
     internal suspend fun drainUntilClosed(timeoutMillis: Long) {
@@ -164,6 +190,7 @@ internal class PeerSocketTracker : Closeable {
 
 class MeshPeerServer(
     private val tls: DeviceTlsContext,
+    private val handshakeTimeoutMillis: Int = PEER_HANDSHAKE_TIMEOUT_MILLIS,
     private val onConnection: suspend (AuthenticatedPeerConnection) -> Unit,
 ) : Closeable {
     private val running = AtomicBoolean(false)
@@ -182,10 +209,20 @@ class MeshPeerServer(
         lifecycleJob = serverScope.coroutineContext[Job]
         serverScope.launch {
             while (isActive && running.get()) {
-                val accepted = runCatching { socket.accept() as SSLSocket }.getOrElse {
-                    if (running.get()) throw it else break
+                val accepted = try {
+                    socket.accept() as SSLSocket
+                } catch (error: Exception) {
+                    if (!running.get() || socket.isClosed) break
+                    // A passing failure (no free file handles, a network change) must not end the
+                    // listener: nothing restarts it, so no device could reach this one again until
+                    // the app was reopened.
+                    SyncLog.warnRepeating("accept", "Could not accept a peer connection", error)
+                    delay(ACCEPT_RETRY_MILLIS)
+                    continue
                 }
-                accepted.soTimeout = PEER_INACTIVITY_TIMEOUT_MILLIS
+                // A caller that connects and then says nothing is dropped after the handshake limit
+                // rather than holding a thread for the five-minute inactivity limit.
+                accepted.soTimeout = handshakeTimeoutMillis
                 activeSockets += accepted
                 if (!running.get()) {
                     activeSockets.remove(accepted)
@@ -196,6 +233,7 @@ class MeshPeerServer(
                     try {
                         runCatching {
                             accepted.startHandshake()
+                            accepted.soTimeout = PEER_INACTIVITY_TIMEOUT_MILLIS
                             AuthenticatedPeerConnection(accepted).use { connection ->
                                 connection.peerTlsIdentity
                                 onConnection(connection)
@@ -235,7 +273,9 @@ internal class MeshPeerClient(
         try {
             socketTracker?.register(socket)
             socket.connect(InetSocketAddress(address, port), PEER_CONNECT_TIMEOUT_MILLIS)
+            socket.soTimeout = PEER_HANDSHAKE_TIMEOUT_MILLIS
             socket.startHandshake()
+            socket.soTimeout = PEER_INACTIVITY_TIMEOUT_MILLIS
             AuthenticatedPeerConnection(socket) { socketTracker?.release(socket) }
                 .also { it.peerTlsIdentity }
         } catch (error: Throwable) {
@@ -275,5 +315,7 @@ object PairingCompletionCodec {
 
 private const val MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 private const val PEER_CONNECT_TIMEOUT_MILLIS = 10_000
+private const val PEER_HANDSHAKE_TIMEOUT_MILLIS = 30_000
+private const val ACCEPT_RETRY_MILLIS = 1_000L
 // This is an inactivity limit, not a transfer-duration limit: every successful socket read resets it.
 internal const val PEER_INACTIVITY_TIMEOUT_MILLIS = 300_000

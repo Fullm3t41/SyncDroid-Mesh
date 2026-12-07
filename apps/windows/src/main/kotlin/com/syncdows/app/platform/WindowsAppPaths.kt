@@ -15,6 +15,9 @@ object WindowsAppPaths {
     val workerLock: Path get() = applicationData.resolve("worker.lock")
     val workerLog: Path get() = applicationData.resolve("worker.log")
 
+    /** Sync history kept for troubleshooting. */
+    val syncLog: Path get() = applicationData.resolve("logs").resolve("sync.log")
+
     internal fun applicationDataPath(localAppData: String?, userHome: String): Path {
         val root = localAppData?.trim()?.takeIf(String::isNotEmpty)?.let(Path::of)
             ?: Path.of(userHome, "AppData", "Local")

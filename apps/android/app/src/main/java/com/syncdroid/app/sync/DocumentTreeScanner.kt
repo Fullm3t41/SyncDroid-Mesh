@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
 import com.syncdroid.app.storage.SyncFilterRules
+import com.syncdroid.shared.sync.ScanHashCache
 
 class DocumentTreeScanner(context: Context) {
     private val appContext = context.applicationContext
@@ -19,11 +20,12 @@ class DocumentTreeScanner(context: Context) {
         treeUri: Uri,
         rules: SyncFilterRules,
         excludedRelativePaths: Set<String> = emptySet(),
+        cache: ScanHashCache? = null,
     ): List<FileManifestEntry> {
         val root = readableRoot(treeUri)
 
         val files = mutableListOf<FileManifestEntry>()
-        scanChildren(root, parentPath = "", rules = rules, excludedRelativePaths = excludedRelativePaths, destination = files)
+        scanChildren(root, parentPath = "", rules = rules, excludedRelativePaths = excludedRelativePaths, destination = files, cache = cache)
         return files.sortedBy(FileManifestEntry::relativePath)
     }
 
@@ -40,6 +42,7 @@ class DocumentTreeScanner(context: Context) {
         destination: MutableSet<String>,
     ) {
         appContext.readSyncChildren(directory).forEach { child ->
+            com.syncdroid.shared.sync.LocalWorkPulse.beat()
             val name = requireNotNull(child.name?.takeIf(String::isNotBlank)) { "Could not read a document name" }
             val relativePath = if (parentPath.isEmpty()) name else "$parentPath/$name"
             when {
@@ -55,30 +58,37 @@ class DocumentTreeScanner(context: Context) {
         rules: SyncFilterRules,
         excludedRelativePaths: Set<String>,
         destination: MutableList<FileManifestEntry>,
+        cache: ScanHashCache?,
     ) {
         appContext.readSyncChildren(directory)
             .sortedWith(compareBy<DocumentFile>({ !it.isDirectory }, { it.name.orEmpty().lowercase() }))
             .forEach { child ->
+                com.syncdroid.shared.sync.LocalWorkPulse.beat()
                 val name = requireNotNull(child.name?.takeIf(String::isNotBlank)) { "Could not read a document name" }
                 val relativePath = if (parentPath.isEmpty()) name else "$parentPath/$name"
                 when {
-                    child.isDirectory -> scanChildren(child, relativePath, rules, excludedRelativePaths, destination)
+                    child.isDirectory -> scanChildren(child, relativePath, rules, excludedRelativePaths, destination, cache)
                     child.isFile && relativePath !in excludedRelativePaths && !isSyncIgnoredPath(relativePath) &&
                         rules.shouldSync(relativePath) -> {
-                        destination += stableEntry(relativePath, child)
+                        destination += stableEntry(relativePath, child, cache)
                     }
                 }
             }
     }
 
-    private fun stableEntry(relativePath: String, document: DocumentFile): FileManifestEntry {
+    private fun stableEntry(relativePath: String, document: DocumentFile, cache: ScanHashCache?): FileManifestEntry {
         repeat(MAX_HASH_ATTEMPTS) {
+            val startedAtMillis = System.currentTimeMillis()
             val sizeBefore = document.length()
             val modifiedBefore = document.lastModified()
+            cache?.reusableHash(relativePath, sizeBefore, modifiedBefore)?.let { known ->
+                return FileManifestEntry(relativePath, sizeBefore, modifiedBefore, known)
+            }
             val hash = requireNotNull(resolver.openInputStream(document.uri)) {
                 "Could not open $relativePath"
             }.buffered().use(FileHasher::sha256)
             if (sizeBefore == document.length() && modifiedBefore == document.lastModified()) {
+                cache?.record(relativePath, sizeBefore, modifiedBefore, hash, startedAtMillis)
                 return FileManifestEntry(
                     relativePath = relativePath,
                     sizeBytes = sizeBefore,

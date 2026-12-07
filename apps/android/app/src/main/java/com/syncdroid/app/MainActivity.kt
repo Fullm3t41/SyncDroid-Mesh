@@ -6,6 +6,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.mutableIntStateOf
+import com.syncdroid.app.diagnostics.AndroidSyncLog
 import com.syncdroid.app.ui.SyncDroidApp
 import com.syncdroid.app.service.SyncServiceController
 import com.syncdroid.app.update.AndroidUpdateProvider
@@ -16,6 +17,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        AndroidSyncLog.install(this)
         AndroidUpdateProvider.schedule(this, checkNow = true)
         handleNavigationIntent(intent)
         setContent { SyncDroidApp(openFoldersRequest = openFoldersRequest.intValue) }
