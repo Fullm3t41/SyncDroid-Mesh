@@ -73,7 +73,7 @@ class FileHistoryRepository(
 
     suspend fun removeTransferredCopy(transfer: RecentFileTransfer, exceptions: FolderExceptionRepository) =
         withContext(Dispatchers.IO) {
-            CloudTransferGate.cloud {
+            CloudTransferGate.userAction {
                 val binding = requireNotNull(syncDao.getBinding(transfer.folderId, localDeviceId)) {
                     "This folder is no longer configured on this device"
                 }
@@ -106,7 +106,7 @@ class FileHistoryRepository(
 
     suspend fun allowFileSyncAgain(folderId: String, path: String, exceptions: FolderExceptionRepository) =
         withContext(Dispatchers.IO) {
-            CloudTransferGate.cloud {
+            CloudTransferGate.userAction {
                 val binding = requireNotNull(syncDao.getBinding(folderId, localDeviceId))
                 val location = requireNotNull(binding.localLocation)
                 val present = if (location.startsWith("content://", true)) {

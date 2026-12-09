@@ -113,9 +113,17 @@ class MeshSyncSession(
         }
     }
 
-    suspend fun runFiles(connection: AuthenticatedPeerConnection): MeshSyncResult = com.syncdroid.app.cloud.CloudTransferGate.tryMesh {
-        fileTransfer.duringSession { connection.keepingAlive { runFilesAdmitted(connection) } }
-    } ?: run {
+    suspend fun runFiles(connection: AuthenticatedPeerConnection): MeshSyncResult {
+        val result = try {
+            com.syncdroid.app.cloud.CloudTransferGate.tryMesh(
+                onStop = { connection.stepAside(MeshSessionCodec.encode(MeshSessionMessage.Error(SESSION_BUSY_REASON))) },
+            ) {
+                fileTransfer.duringSession { connection.keepingAlive { runFilesAdmitted(connection) } }
+            }
+        } catch (stopped: com.syncdroid.shared.sync.WorkStoppedException) {
+            throw SyncPausedForFileActionException(stopped)
+        }
+        if (result != null) return result
         connection.declineBusySession()
         throw PeerSessionBusyException()
     }
@@ -756,7 +764,15 @@ private suspend inline fun <reified T : MeshSessionMessage> AuthenticatedPeerCon
     }
 }
 
-internal class PeerSessionBusyException : IllegalStateException(SESSION_BUSY_REASON)
+internal open class PeerSessionBusyException : IllegalStateException(SESSION_BUSY_REASON)
+
+/**
+ * This device stopped its own sync because the user changed a file in the app. The peer was told
+ * this device is busy, and both sides retry as they do for any busy session.
+ */
+internal class SyncPausedForFileActionException(cause: Throwable) : PeerSessionBusyException() {
+    init { initCause(cause) }
+}
 
 private fun LocalFolderBindingEntity.directDirectoryOrNull(): File? {
     val location = configuredLocationOrNull() ?: return null

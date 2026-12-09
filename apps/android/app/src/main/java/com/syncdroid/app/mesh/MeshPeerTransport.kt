@@ -14,6 +14,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
+import kotlin.concurrent.thread
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -83,6 +84,31 @@ class AuthenticatedPeerConnection internal constructor(
     }
 
     override fun close() = socket.close()
+
+    /**
+     * Ends a sync from outside it, so something the user is waiting for can run. The peer is sent
+     * [busyMessage], which it retries quietly; a bare close would look like a failed sync to it.
+     * Returns at once. The connection closes shortly after the peer has had time to read the
+     * message, or at [STEP_ASIDE_LIMIT_MILLIS] if this device is stuck sending to a peer that has
+     * stopped reading.
+     */
+    internal fun stepAside(busyMessage: ByteArray) {
+        thread(isDaemon = true, name = "mesh-step-aside") {
+            runCatching {
+                synchronized(output) {
+                    output.writeInt(busyMessage.size)
+                    output.write(busyMessage)
+                    output.flush()
+                }
+                Thread.sleep(STEP_ASIDE_LINGER_MILLIS)
+            }
+            runCatching { close() }
+        }
+        thread(isDaemon = true, name = "mesh-step-aside-limit") {
+            runCatching { Thread.sleep(STEP_ASIDE_LIMIT_MILLIS) }
+            runCatching { close() }
+        }
+    }
 
     internal fun bindAuthenticatedPeer(value: PeerIdentity, capabilities: Set<String> = emptySet()) {
         peer = value
@@ -190,6 +216,8 @@ private const val MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 private const val ACCEPT_RETRY_MILLIS = 1_000L
 private const val PEER_CONNECT_TIMEOUT_MILLIS = 10_000
 private const val PEER_HANDSHAKE_TIMEOUT_MILLIS = 30_000
+private const val STEP_ASIDE_LINGER_MILLIS = 250L
+private const val STEP_ASIDE_LIMIT_MILLIS = 1_500L
 // An inactivity limit, matching the desktop apps: every successful read resets it.
 internal const val PEER_INACTIVITY_TIMEOUT_MILLIS = 300_000
 private const val TAG = "SyncDroidMesh"

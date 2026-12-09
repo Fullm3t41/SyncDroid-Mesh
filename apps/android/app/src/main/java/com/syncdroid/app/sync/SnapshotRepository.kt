@@ -42,10 +42,11 @@ class SnapshotRepository(
         val baseline = syncDao.folderIndexState(folderId, originDeviceId)?.maxSequence
         val localExceptions = exceptionRepository.locallyActivePaths(folderId, originDeviceId)
         val presentPaths = scanner.listRelativeFilePaths(rootDirectory)
+        val blockLists = ScannedBlockLists()
         val scannedFiles = scanWithCache(folderId, rootDirectory.canonicalPath) { cache ->
-            scanner.scan(rootDirectory, rules, localExceptions, cache)
+            scanner.scan(rootDirectory, rules, localExceptions, cache, blockLists)
         }
-        return persistScan(folderId, originDeviceId, scannedFiles, presentPaths, nowMillis, baseline)
+        return persistScan(folderId, originDeviceId, scannedFiles, presentPaths, nowMillis, baseline, blockLists)
     }
 
     suspend fun scanDocumentTree(
@@ -111,11 +112,28 @@ class SnapshotRepository(
         locallyPresentPaths: Set<String>,
         nowMillis: Long,
         baselineMaxSequence: Long?,
+        blockLists: ScannedBlockLists? = null,
     ): SnapshotManifest? = database.withTransaction {
         if (syncDao.folderIndexState(folderId, originDeviceId)?.maxSequence != baselineMaxSequence) {
             null
         } else {
             persistCurrentScan(folderId, originDeviceId, scannedFiles, locallyPresentPaths, nowMillis)
+                .also { storeBlockLists(folderId, blockLists) }
+        }
+    }
+
+    /** Saves the block lists a scan worked out, for the file versions the scan ended up recording. */
+    private suspend fun storeBlockLists(folderId: String, blockLists: ScannedBlockLists?) {
+        val manifests = BlockManifestRepository(syncDao)
+        for ((relativePath, content) in blockLists?.all().orEmpty()) {
+            val version = syncDao.fileVersion(folderId, relativePath) ?: continue
+            if (version.deleted || version.sizeBytes != content.sizeBytes ||
+                !version.contentSha256.equals(content.contentSha256, ignoreCase = true)) continue
+            manifests.store(BlockManifest(
+                folderId, version.fileId, version.relativePath, content.sizeBytes, version.contentSha256,
+                content.blockSizeBytes,
+                content.blocks.map { FileBlock(it.index, it.offsetBytes, it.sizeBytes, it.sha256) },
+            ))
         }
     }
 

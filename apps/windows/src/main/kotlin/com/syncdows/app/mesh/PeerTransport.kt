@@ -15,6 +15,7 @@ import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
+import kotlin.concurrent.thread
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 import kotlinx.coroutines.CoroutineScope
@@ -148,6 +149,31 @@ class AuthenticatedPeerConnection internal constructor(
                     input.skipNBytes(size.toLong())
                 }
             }
+        }
+    }
+
+    /**
+     * Ends a sync from outside it, so something the user is waiting for can run. The peer is sent
+     * [busyMessage], which it retries quietly; a bare close would look like a failed sync to it.
+     * Returns at once. The connection closes shortly after the peer has had time to read the
+     * message, or at [STEP_ASIDE_LIMIT_MILLIS] if this device is stuck sending to a peer that has
+     * stopped reading.
+     */
+    internal fun stepAside(busyMessage: ByteArray) {
+        thread(isDaemon = true, name = "mesh-step-aside") {
+            runCatching {
+                synchronized(output) {
+                    output.writeInt(busyMessage.size)
+                    output.write(busyMessage)
+                    output.flush()
+                }
+                Thread.sleep(STEP_ASIDE_LINGER_MILLIS)
+            }
+            runCatching { close() }
+        }
+        thread(isDaemon = true, name = "mesh-step-aside-limit") {
+            runCatching { Thread.sleep(STEP_ASIDE_LIMIT_MILLIS) }
+            runCatching { close() }
         }
     }
 
@@ -317,5 +343,7 @@ private const val MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 private const val PEER_CONNECT_TIMEOUT_MILLIS = 10_000
 private const val PEER_HANDSHAKE_TIMEOUT_MILLIS = 30_000
 private const val ACCEPT_RETRY_MILLIS = 1_000L
+private const val STEP_ASIDE_LINGER_MILLIS = 250L
+private const val STEP_ASIDE_LIMIT_MILLIS = 1_500L
 // This is an inactivity limit, not a transfer-duration limit: every successful socket read resets it.
 internal const val PEER_INACTIVITY_TIMEOUT_MILLIS = 300_000

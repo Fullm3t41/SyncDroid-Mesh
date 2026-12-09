@@ -1,8 +1,11 @@
 package com.syncdroid.shared.sync
 
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -19,13 +22,41 @@ import kotlinx.coroutines.launch
  */
 object LocalWorkPulse {
     private val steps = AtomicLong()
+    private val stop = ThreadLocal<WorkStop?>()
 
+    /**
+     * Counts one step. In a sync that has been asked to stop (see [stoppedBy]) it throws instead,
+     * which is how a scan or copy that never touches the network gets interrupted.
+     */
     fun beat() {
         steps.incrementAndGet()
+        if (stop.get()?.requested == true) throw WorkStoppedException()
     }
 
     fun count(): Long = steps.get()
+
+    /** A coroutine context in which [beat] throws once [workStop] has been requested. */
+    fun stoppedBy(workStop: WorkStop): CoroutineContext = stop.asContextElement(workStop)
 }
+
+/**
+ * Asks one sync to give way to something the user is waiting for, such as deleting a file. A sync
+ * can spend many minutes on a large folder; the user's own action should not queue behind it.
+ */
+class WorkStop {
+    private val flag = AtomicBoolean(false)
+
+    val requested: Boolean get() = flag.get()
+
+    /** Returns true the first time it is called. */
+    fun request(): Boolean = flag.compareAndSet(false, true)
+}
+
+/**
+ * Local sync work was stopped part-way. Deliberately not an IOException or IllegalStateException:
+ * scans skip a folder that fails with one of those, and a stopped scan must end the sync instead.
+ */
+class WorkStoppedException(cause: Throwable? = null) : RuntimeException("Sync stopped for a file action", cause)
 
 /** How often a working device tells a waiting peer it is still there. */
 const val KEEP_ALIVE_INTERVAL_MILLIS = 20_000L

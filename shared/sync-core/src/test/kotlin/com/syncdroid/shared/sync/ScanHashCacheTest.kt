@@ -51,7 +51,25 @@ class ScanHashCacheTest {
         // A sync replaced the file: the index moved on, so the cached hash must not describe it.
         stored()
         assertNull(open(indexed = mapOf("save.dat" to hashB)).reusableHash("save.dat", 10, modified))
-        assertNull(open(indexed = emptyMap()).reusableHash("save.dat", 10, modified))
+    }
+
+    @Test
+    fun aFileReadByAScanThatNeverFinishedIsNotReadAgain() {
+        // The scan was stopped before it reached the index, so the index does not know the file.
+        stored()
+        assertEquals(hashA, open(indexed = emptyMap()).reusableHash("save.dat", 10, modified))
+    }
+
+    @Test
+    fun whatAScanHasReadIsWrittenWhileItRunsNotOnlyWhenItEnds() {
+        // Stands in for the app being killed part-way through a large folder: save() is never called.
+        ScanHashCache.open(directory, "folder", "/sync", emptyMap(), saveIntervalMillis = 0)
+            .record("rom-1.nds", 10, modified, hashA, settled)
+        assertEquals(hashA, open(indexed = emptyMap()).reusableHash("rom-1.nds", 10, modified))
+
+        // At the normal interval a scan that has only just begun has written nothing yet.
+        open(indexed = emptyMap()).record("rom-2.nds", 20, modified, hashB, settled)
+        assertNull(open(indexed = emptyMap()).reusableHash("rom-2.nds", 20, modified))
     }
 
     @Test

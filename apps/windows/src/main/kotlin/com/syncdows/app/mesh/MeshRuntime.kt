@@ -11,6 +11,8 @@ import com.syncdroid.shared.sync.RecentFileTransfer
 import kotlinx.coroutines.flow.update
 import com.syncdroid.shared.sync.formatTransferRate
 import com.syncdroid.shared.sync.LiveFileTransfer
+import com.syncdroid.shared.sync.LocalWorkPulse
+import com.syncdroid.shared.sync.WorkStop
 import com.syncdroid.shared.protocol.PairingCompletionMessage
 import com.syncdroid.shared.sync.MeshRouteCandidate
 import com.syncdroid.shared.sync.initialMeshFanoutTargets
@@ -54,7 +56,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 
 data class VisiblePairingOffer(val code: String, val expiresAtMillis: Long)
@@ -122,6 +123,10 @@ class MeshRuntime(
     private val stableConnections = ConcurrentHashMap.newKeySet<AuthenticatedPeerConnection>()
     private val outboundSockets = PeerSocketTracker()
     private val syncMutex = Mutex()
+
+    /** The sync holding [syncMutex], if one is, so a file action can stop it. */
+    @Volatile
+    private var runningSync: RunningSync? = null
     private val fileHistory = FileHistoryRepository(store, identity.deviceId)
     private val chatAttachments = ChatAttachmentStore(store)
     private val cloud = DesktopCloudSync(preferences, store, identity, syncMutex,
@@ -611,7 +616,7 @@ class MeshRuntime(
     }.flowOn(kotlinx.coroutines.Dispatchers.IO)
 
     suspend fun removeTransferredCopy(transfer: RecentFileTransfer) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        syncMutex.withLock {
+        aheadOfSync {
             val engine = FileSyncEngine(store, identity, requireNotNull(store.profile()))
             engine.deleteFromThisDevice(transfer.folderId, transfer.path, transfer.contentSha256)
             refresh("File removed from this device")
@@ -619,18 +624,18 @@ class MeshRuntime(
     }
 
     suspend fun filesForManagement(folderId: String): List<ManagedFile> = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        syncMutex.withLock { FileSyncEngine(store, identity, requireNotNull(store.profile())).managedFiles(folderId) }
+        aheadOfSync { FileSyncEngine(store, identity, requireNotNull(store.profile())).managedFiles(folderId) }
     }
 
     suspend fun restoreManagedFile(folderId: String, relativePath: String) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        syncMutex.withLock {
+        aheadOfSync {
             FileSyncEngine(store, identity, requireNotNull(store.profile())).allowFileSyncAgain(folderId, relativePath)
             refresh("File can download again on the next sync")
         }
     }
 
     suspend fun deleteManagedFile(folderId: String, relativePath: String, allDevices: Boolean) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        syncMutex.withLock {
+        aheadOfSync {
             val engine = FileSyncEngine(store, identity, requireNotNull(store.profile()))
             if (allDevices) engine.deleteFromAllDevices(folderId, listOf(relativePath))
             else engine.deleteFromThisDevice(folderId, relativePath)
@@ -639,7 +644,7 @@ class MeshRuntime(
     }
 
     suspend fun deleteFilesFromAllDevices(folderId: String, paths: List<String>) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        syncMutex.withLock {
+        aheadOfSync {
             val profile = requireNotNull(store.profile())
             FileSyncEngine(store, identity, profile).deleteFromAllDevices(folderId, paths)
             refresh("Deletion saved · other devices will apply it on their next sync")
@@ -650,7 +655,7 @@ class MeshRuntime(
         val profile = store.profile() ?: return@launch
         updateBusy("Recovering file…")
         runCatching {
-            syncMutex.withLock {
+            aheadOfSync {
                 val path = fileHistory.recover(eventId, profile)
                 store.historyEvent(eventId)?.folderId?.let { folderId ->
                     if (store.localActiveSyncException(folderId, path, identity.deviceId)) {
@@ -668,7 +673,7 @@ class MeshRuntime(
         val profile = store.profile() ?: return@launch
         updateBusy("Restoring $relativePath to synchronization…")
         runCatching {
-            syncMutex.withLock {
+            aheadOfSync {
                 val root = FileSyncEngine(store, identity, profile).configuredRoot(folderId)
                 if (root != null && !java.nio.file.Files.exists(root.resolve(relativePath))) {
                     store.resetExcludedFile(folderId, relativePath, identity.deviceId)
@@ -890,6 +895,15 @@ class MeshRuntime(
         bonjour.stopMeshAdvertisement()
     }
 
+    /**
+     * Runs a file action the user is waiting for, with no sync running. A sync in progress is
+     * stopped rather than waited for: a large folder can keep one going for many minutes, and the
+     * window would show nothing happening until it ended. The peer is told this device is busy and
+     * the sync is retried.
+     */
+    private suspend fun <T> aheadOfSync(block: suspend () -> T): T =
+        syncMutex.withLockAheadOf(stopHolder = { runningSync?.stepAside() }, block = block)
+
     private suspend fun runStableSession(connection: AuthenticatedPeerConnection, profile: MeshProfile) {
         stableConnections += connection
         try {
@@ -905,6 +919,7 @@ class MeshRuntime(
             fun elapsed() = "%.1f s".format(java.util.Locale.ROOT, (System.nanoTime() - sessionStartedAtNanos) / 1_000_000_000.0)
             var filesSynced = false
             var putOff = false
+            var pausedForFileAction = false
             SyncLog.info("Sync with $peerName started")
             try {
                 // One device is served at a time. A device that has waited this long is told so; left
@@ -915,13 +930,15 @@ class MeshRuntime(
                     connection.declineAsBusy()
                     throw PeerSessionBusyException()
                 }
+                val running = RunningSync(connection)
+                runningSync = running
                 try {
                     var transferred = 0L
                     var incomingTransferred = 0L
                     var incomingTotal = 0L
                     var displayedPercent = -1
                     val startedAt = System.nanoTime()
-                    val result = MeshFileSyncSession(
+                    val result = kotlinx.coroutines.withContext(LocalWorkPulse.stoppedBy(running.stop)) { MeshFileSyncSession(
                         store = store,
                         identity = identity,
                         profile = profile,
@@ -963,7 +980,7 @@ class MeshRuntime(
                             updatePeerSyncState(remoteId)
                             mutableState.value = mutableState.value.copy(status = "Scanning configured folders…")
                         },
-                    ).runFiles(connection, remoteId)
+                    ).runFiles(connection, remoteId) }
                     lastSessionAtMillis[remoteId] = System.currentTimeMillis()
                     connectionBackoff.succeeded(remoteId)
                     reportedFailures.remove(remoteId)
@@ -982,15 +999,28 @@ class MeshRuntime(
                             sourcePeerId = remoteId,
                         )
                     }
+                } catch (error: Exception) {
+                    // Stopping closes the connection under the sync, so it can fail in many ways.
+                    if (running.stop.requested && error !is CancellationException) {
+                        pausedForFileAction = true
+                        throw PeerSessionBusyException().apply { initCause(error) }
+                    }
+                    throw error
                 } finally {
+                    runningSync = null
                     syncMutex.unlock()
                 }
                 // Keep the peer authenticated and tracked, but let other peers sync files meanwhile.
                 exchangeMeshUpdates(updateCache, identity.deviceId, remoteId, connection)
             } catch (error: Throwable) {
                 when {
-                    error is PeerSessionBusyException -> if (!putOff)
-                        SyncLog.info("Sync with $peerName stepped aside after ${elapsed()}: the peer is busy with another session")
+                    error is PeerSessionBusyException -> when {
+                        putOff -> Unit
+                        pausedForFileAction -> SyncLog.info(
+                            "Sync with $peerName paused after ${elapsed()} so a file change made in the app could be saved; it will be retried",
+                        )
+                        else -> SyncLog.info("Sync with $peerName stepped aside after ${elapsed()}: the peer is busy with another session")
+                    }
                     error is CancellationException -> if (!filesSynced) {
                         SyncLog.warn("Sync with $peerName interrupted after ${elapsed()}: syncing stopped before it finished")
                     }
@@ -1344,6 +1374,36 @@ internal class ConnectionBackoff(
     fun clear() {
         failures.clear()
         notBeforeMillis.clear()
+    }
+}
+
+/** The sync that holds the sync lock, and the means to stop it for a file action. */
+internal class RunningSync(private val connection: AuthenticatedPeerConnection) {
+    val stop = WorkStop()
+
+    fun stepAside() {
+        if (stop.request()) connection.stepAsideAsBusy()
+    }
+}
+
+/**
+ * Takes the lock for something the user is waiting for, asking whatever holds it to stop. It keeps
+ * asking until the lock is free: a sync that was waiting its turn can take the lock first, and that
+ * one has to give way as well.
+ */
+internal suspend fun <T> Mutex.withLockAheadOf(
+    stopHolder: () -> Unit,
+    pollMillis: Long = QUEUE_POLL_MILLIS,
+    block: suspend () -> T,
+): T {
+    while (!tryLock()) {
+        stopHolder()
+        delay(pollMillis)
+    }
+    try {
+        return block()
+    } finally {
+        unlock()
     }
 }
 

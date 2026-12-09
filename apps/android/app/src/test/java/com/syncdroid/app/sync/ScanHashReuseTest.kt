@@ -117,4 +117,42 @@ class ScanHashReuseTest {
         assertEquals(hashOf("level 99"), current.contentSha256)
         assertEquals(indexed.localSequence, current.localSequence)
     }
+
+    @Test fun aLargeFileGetsItsBlockListFromTheSameReadAsItsHash() = withFolder { db, snapshots, id, root ->
+        val rom = File(root, "roms/game.nds").apply {
+            parentFile!!.mkdirs()
+            writeBytes(ByteArray(3 * 1024 * 1024) { (it % 251).toByte() })
+        }
+        File(root, "slot.sav").writeText("level 20")
+        snapshots.scanDirectFolder("saves", id, root, SyncFilterRules())
+
+        // Telling a peer about the file used to read all of it a second time to build this list.
+        val version = db.syncDao().fileVersion("saves", "roms/game.nds")!!
+        val stored = BlockManifestRepository(db.syncDao())
+            .load("saves", version.fileId, version.relativePath, version.sizeBytes, version.contentSha256)
+        assertEquals(BlockManifestBuilder.build("saves", version.fileId, version.relativePath, rom), stored)
+        assertEquals(rom.inputStream().use(FileHasher::sha256), version.contentSha256)
+
+        // Small files are sent whole and need no list.
+        val small = db.syncDao().fileVersion("saves", "slot.sav")!!
+        assertEquals(emptyList<Any>(), db.syncDao().fileBlocks("saves", small.fileId, small.contentSha256))
+    }
+
+    @Test fun aScanStoppedForAFileActionChangesNothingInTheIndex() = withFolder { db, snapshots, id, root ->
+        File(root, "slot.sav").writeText("level 20")
+        File(root, "other.sav").writeText("level 3")
+        snapshots.scanDirectFolder("saves", id, root, SyncFilterRules())
+        val before = db.syncDao().fileVersions("saves")
+
+        val stop = com.syncdroid.shared.sync.WorkStop().also { it.request() }
+        val outcome = runCatching {
+            kotlinx.coroutines.withContext(com.syncdroid.shared.sync.LocalWorkPulse.stoppedBy(stop)) {
+                snapshots.scanDirectFolder("saves", id, root, SyncFilterRules())
+            }
+        }
+
+        assertEquals(true, outcome.exceptionOrNull() is com.syncdroid.shared.sync.WorkStoppedException)
+        // A scan cut short has seen only some of the files. None of the rest may be taken as deleted.
+        assertEquals(before, db.syncDao().fileVersions("saves"))
+    }
 }

@@ -19,9 +19,14 @@ import java.security.MessageDigest
  * - the file had been left alone for [RACY_WINDOW_MILLIS] before it was read. Storage with coarse
  *   timestamps (FAT keeps two seconds) can hide a second write made straight after the first, so a
  *   file read that soon after a change is read again on the next scan;
- * - the folder's index still records the same hash for the path. When a sync replaces a file, the
+ * - the folder's index does not record other content for the path. When a sync replaces a file, the
  *   index moves to the new content, so the old cached hash is never applied to the new file even if
- *   its size and time happen to match.
+ *   its size and time happen to match. A file the index does not know yet keeps its hash: that is
+ *   a file read by a scan that never finished, and reading it again would mean a first scan of a
+ *   large folder starts from nothing every time the app is stopped part-way.
+ *
+ * The cache is written every [SAVE_INTERVAL_MILLIS] while a scan reads files, not only when the
+ * scan ends, for the same reason.
  *
  * The cache is disposable: a missing, unreadable or mismatched file only means the next scan reads
  * everything once. It never decides what a file contains without the file's own size and time.
@@ -31,6 +36,7 @@ class ScanHashCache private constructor(
     private val rootKey: String,
     private val indexedHashes: Map<String, String>,
     private val entries: MutableMap<String, Entry>,
+    private val saveIntervalMillis: Long,
 ) {
     private data class Entry(
         val sizeBytes: Long,
@@ -40,6 +46,7 @@ class ScanHashCache private constructor(
     )
 
     private var dirty = false
+    private var lastSavedAtMillis = System.currentTimeMillis()
 
     /** Files whose stored hash was reused since this cache was opened. */
     var reusedCount = 0
@@ -57,7 +64,8 @@ class ScanHashCache private constructor(
         val entry = entries[relativePath] ?: return null
         if (modifiedAtMillis <= 0L || entry.sizeBytes != sizeBytes || entry.modifiedAtMillis != modifiedAtMillis) return null
         if (!settledBefore(modifiedAtMillis, entry.hashedAtMillis)) return null
-        if (indexedHashes[relativePath]?.equals(entry.sha256, ignoreCase = true) != true) return null
+        val indexed = indexedHashes[relativePath]
+        if (indexed != null && !indexed.equals(entry.sha256, ignoreCase = true)) return null
         reusedCount++
         return entry.sha256
     }
@@ -76,6 +84,7 @@ class ScanHashCache private constructor(
         }
         val entry = Entry(sizeBytes, modifiedAtMillis, hashStartedAtMillis, normalized)
         if (entries.put(relativePath, entry) != entry) dirty = true
+        if (dirty && System.currentTimeMillis() - lastSavedAtMillis >= saveIntervalMillis) save()
     }
 
     /**
@@ -85,6 +94,7 @@ class ScanHashCache private constructor(
     @Synchronized
     fun save(presentPaths: Set<String>? = null) {
         if (presentPaths != null && entries.keys.retainAll(presentPaths)) dirty = true
+        lastSavedAtMillis = System.currentTimeMillis()
         if (!dirty) return
         runCatching {
             Files.createDirectories(file.parent)
@@ -119,6 +129,9 @@ class ScanHashCache private constructor(
         /** How long a file must have been unchanged before its hash was read for the hash to be trusted. */
         const val RACY_WINDOW_MILLIS = 5_000L
 
+        /** How often a scan that is reading files writes what it has read so far. */
+        const val SAVE_INTERVAL_MILLIS = 30_000L
+
         private const val MAGIC = 0x53444843 // "SDHC"
         private const val FORMAT_VERSION = 1
         private const val MAX_ENTRIES = 2_000_000
@@ -134,6 +147,7 @@ class ScanHashCache private constructor(
             folderId: String,
             rootKey: String,
             indexedHashes: Map<String, String>,
+            saveIntervalMillis: Long = SAVE_INTERVAL_MILLIS,
         ): ScanHashCache {
             val file = directory.resolve(cacheFileName(folderId))
             return ScanHashCache(
@@ -141,6 +155,7 @@ class ScanHashCache private constructor(
                 rootKey,
                 indexedHashes,
                 runCatching { read(file, rootKey) }.getOrNull() ?: mutableMapOf(),
+                saveIntervalMillis,
             )
         }
 

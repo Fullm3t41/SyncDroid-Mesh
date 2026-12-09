@@ -84,4 +84,22 @@ class ScanHashReuseTest {
         assertEquals(hashOf("level 99"), current.contentSha256)
         assertEquals(indexed.localSequence, current.localSequence)
     }
+
+    @Test fun aScanStoppedForAFileActionEndsInsteadOfSkippingTheFolder() = withFolder { store, engine, folderId, root ->
+        Files.writeString(root.resolve("slot.sav"), "level 20")
+        Files.writeString(root.resolve("other.sav"), "level 3")
+        engine.scanConfiguredFolders()
+        val before = store.fileVersions(folderId)
+
+        val stop = com.syncdroid.shared.sync.WorkStop().also { it.request() }
+        val outcome = kotlinx.coroutines.runBlocking {
+            kotlinx.coroutines.withContext(com.syncdroid.shared.sync.LocalWorkPulse.stoppedBy(stop)) {
+                runCatching { engine.scanConfiguredFolders() }
+            }
+        }
+
+        // An unreadable folder is skipped and the sync carries on. A stopped scan must end the sync.
+        assertEquals(true, outcome.exceptionOrNull() is com.syncdroid.shared.sync.WorkStoppedException)
+        assertEquals(before, store.fileVersions(folderId))
+    }
 }

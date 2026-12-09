@@ -1206,7 +1206,7 @@ fun SyncDroidApp(openFoldersRequest: Int = 0) {
                         },
                         onDeleteEverywhere = { paths, permanent ->
                             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                                com.syncdroid.app.cloud.CloudTransferGate.cloud {
+                                com.syncdroid.app.cloud.CloudTransferGate.userAction {
                                     val binding = requireNotNull(database.syncDao().getBinding(folder.meshFolderId, identity.deviceId))
                                     fileHistory.deleteFromAllDevices(binding, paths, permanent)
                                 }

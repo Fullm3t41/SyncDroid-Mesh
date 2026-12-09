@@ -415,7 +415,13 @@ class MeshRuntime(
             session.exchangeUpdates(connection)
         } catch (error: PeerSessionBusyException) {
             Log.d(TAG, "Concurrent session with $peerName was superseded")
-            SyncLog.info("Sync with $peerName stepped aside after ${elapsed()}: another session with it is running or it is busy")
+            SyncLog.info(
+                if (error is SyncPausedForFileActionException) {
+                    "Sync with $peerName paused after ${elapsed()} so a file change made in the app could be saved; it will be retried"
+                } else {
+                    "Sync with $peerName stepped aside after ${elapsed()}: another session with it is running or it is busy"
+                },
+            )
             onEvent(MeshRuntimeEvent.SyncInterrupted(connection.peer.deviceId, peerName))
             throw error
         } catch (error: CancellationException) {
