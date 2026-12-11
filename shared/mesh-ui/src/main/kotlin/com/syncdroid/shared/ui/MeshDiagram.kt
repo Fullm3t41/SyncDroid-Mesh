@@ -20,9 +20,18 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -33,6 +42,8 @@ import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.util.Locale
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
 internal data class DiagramPeer(
     val name: String,
@@ -41,7 +52,50 @@ internal data class DiagramPeer(
     val lastOnlineAtMillis: Long?,
     val syncing: Boolean,
     val syncProgress: Float?,
+    val deviceId: String = name,
+    /** This device has an open session with the peer. */
+    val connected: Boolean = online,
+    /** Other devices the peer has a session with, and whether that session is syncing. */
+    val links: Map<String, Boolean> = emptyMap(),
 )
+
+internal enum class MeshLineKind { Syncing, Connected, InRange, Offline }
+
+internal data class MeshLine(val from: String, val to: String, val kind: MeshLineKind)
+
+private const val LOCAL_NODE_ID = "\u0000this-device"
+private const val MAX_ANIMATION_FRAMES = 600
+
+/**
+ * Every line on the map. Sessions this device has, sessions between other devices, and for a
+ * device with no session at all, a faint line back to this device: plain if it is in range,
+ * dashed if it is offline, so it stays attached to the web.
+ */
+internal fun meshLines(peers: List<DiagramPeer>): List<MeshLine> {
+    val present = peers.associateBy { it.deviceId }
+    val lines = linkedMapOf<Pair<String, String>, MeshLineKind>()
+    fun add(a: String, b: String, kind: MeshLineKind) {
+        val key = if (a < b) a to b else b to a
+        val existing = lines[key]
+        if (existing == null || kind.ordinal < existing.ordinal) lines[key] = kind
+    }
+    for (peer in peers) {
+        when {
+            peer.syncing -> add(LOCAL_NODE_ID, peer.deviceId, MeshLineKind.Syncing)
+            peer.connected && peer.online -> add(LOCAL_NODE_ID, peer.deviceId, MeshLineKind.Connected)
+        }
+        if (!peer.online) continue
+        for ((other, syncing) in peer.links) {
+            if (present[other]?.online != true) continue
+            add(peer.deviceId, other, if (syncing) MeshLineKind.Syncing else MeshLineKind.Connected)
+        }
+    }
+    val attached = lines.keys.flatMapTo(HashSet()) { listOf(it.first, it.second) }
+    for (peer in peers) if (peer.deviceId !in attached) {
+        add(LOCAL_NODE_ID, peer.deviceId, if (peer.online) MeshLineKind.InRange else MeshLineKind.Offline)
+    }
+    return lines.map { (key, kind) -> MeshLine(key.first, key.second, kind) }
+}
 
 @Composable
 internal fun MeshDiagram(
@@ -55,23 +109,33 @@ internal fun MeshDiagram(
     val hub = MaterialTheme.colorScheme.onSurface
     val spoke = MaterialTheme.colorScheme.secondary
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
-    val progressRotation = if (peers.any { it.syncing && it.syncProgress == null }) rememberInfiniteTransition(label = "mesh progress").animateFloat(
+    val ordered = peers.distinctBy { it.deviceId }.sortedBy { it.deviceId }
+    val lines = meshLines(ordered)
+    val animating = ordered.any { it.syncing && it.syncProgress == null } || lines.any { it.kind == MeshLineKind.Syncing }
+    // Read only while drawing, so a running sync redraws the lines without recomposing the map.
+    val still = remember { mutableFloatStateOf(0f) }
+    val phaseState: State<Float> = if (animating) rememberInfiniteTransition(label = "mesh progress").animateFloat(
         initialValue = 0f,
         targetValue = 360f,
         animationSpec = infiniteRepeatable(tween(1_200, easing = LinearEasing)),
         label = "mesh progress rotation",
-    ).value else 0f
+    ) else still
+
+    val web = remember { MeshWebLayout() }
+    var frame by remember { mutableIntStateOf(0) }
+    val scope = rememberCoroutineScope()
+    val motion = remember { arrayOfNulls<Job>(1) }
 
     androidx.compose.ui.layout.SubcomposeLayout(
         modifier = modifier.fillMaxWidth()
             .clip(RoundedCornerShape(24.dp))
             .background(surface),
     ) { constraints ->
+        check(frame >= 0) // Reading the frame counter lays the map out again on each animation frame.
         val width = constraints.maxWidth
         val padding = minOf(16.dp.roundToPx(), width / 4)
         val gap = 16.dp.roundToPx()
-        val nodeWidth = minOf(136.dp.roundToPx(), (width - padding * 2).coerceAtLeast(1))
-        val ordered = peers.sortedByDescending { if (it.syncing) 2 else if (it.online) 1 else 0 }
+        val nodeWidth = minOf(128.dp.roundToPx(), (width - padding * 2).coerceAtLeast(1))
         val nodes = subcompose("devices") {
             Column(
                 Modifier.combinedClickable(onClick = {}, onLongClick = onRenameCurrentDevice, onLongClickLabel = "Rename this device"),
@@ -107,10 +171,10 @@ internal fun MeshDiagram(
                                     radius = size.minDimension / 2f - inset,
                                     style = Stroke(width = 3.dp.toPx()))
                                 drawArc(color = spoke,
-                                    startAngle = if (peer.syncProgress == null) progressRotation - 90f else -90f,
+                                    startAngle = if (peer.syncProgress == null) phaseState.value - 90f else -90f,
                                     sweepAngle = peer.syncProgress?.let { 360f * it.coerceIn(0f, 1f) } ?: 105f,
                                     useCenter = false,
-                                    topLeft = androidx.compose.ui.geometry.Offset(inset, inset),
+                                    topLeft = Offset(inset, inset),
                                     size = androidx.compose.ui.geometry.Size(size.width - inset * 2, size.height - inset * 2),
                                     style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round))
                             }
@@ -133,29 +197,61 @@ internal fun MeshDiagram(
                         color = muted, textAlign = TextAlign.Center, modifier = Modifier.background(surface))
                 }
             }
+        // A fixed width keeps a box the same size as its label changes ("Syncing 9%" to "10%").
         }.map { it.measure(androidx.compose.ui.unit.Constraints.fixedWidth(nodeWidth)) }
-        val plan = planMeshMap(width, nodeWidth, nodes.map { it.height }, padding, gap, 332.dp.roundToPx())
+
+        val ids = listOf(LOCAL_NODE_ID) + ordered.map { it.deviceId }
+        // Nodes are measured at their natural width; the label box is at least a circle wide.
+        val webNodes = nodes.mapIndexed { i, node -> MeshWebNode(ids[i], node.width + padding, node.height) }
+        val firstLayout = web.width == 0
+        val changed = web.update(webNodes, lines.map { it.from to it.to }, width - padding * 2, 300.dp.roundToPx(), gap)
+        if (changed) {
+            motion[0]?.cancel()
+            if (firstLayout) web.settle() else motion[0] = scope.launch {
+                var quiet = 0
+                var frames = 0
+                // Capped so a map that keeps twitching by a fraction of a pixel still stops.
+                while (quiet < 10 && frames++ < MAX_ANIMATION_FRAMES) {
+                    withFrameNanos { }
+                    quiet = if (web.atRest(web.step())) quiet + 1 else 0
+                    frame++
+                }
+                web.finish()
+                frame++
+            }
+        }
+        val mapHeight = web.mapHeight() + padding * 2
+        val corners = ids.indices.associate { i ->
+            val (left, top) = web.topLeft(ids[i])
+            ids[i] to Triple(left + padding + (webNodes[i].width - nodes[i].width) / 2, top + padding, nodes[i].width)
+        }
+        val localCircle = 29.dp.roundToPx()
+        val peerCircle = 26.dp.roundToPx()
+        fun centre(id: String): Offset {
+            val (left, top, nodeWidthPx) = corners.getValue(id)
+            return Offset(left + nodeWidthPx / 2f, (top + if (id == LOCAL_NODE_ID) localCircle else peerCircle).toFloat())
+        }
+        val segments = lines.map { Triple(centre(it.from), centre(it.to), it.kind) }
         val canvas = subcompose("connections") {
             Canvas(Modifier) {
-                val local = plan.positions[0]
-                val origin = androidx.compose.ui.geometry.Offset(local.x + nodeWidth / 2f, local.y + 29.dp.toPx())
-                if (plan.radial) ordered.forEachIndexed { index, peer ->
-                    val position = plan.positions[index + 1]
-                    drawLine(
-                        color = if (peer.online) spoke.copy(alpha = 0.65f) else line,
-                        start = origin,
-                        end = androidx.compose.ui.geometry.Offset(position.x + nodeWidth / 2f, position.y + 26.dp.toPx()),
-                        strokeWidth = if (peer.online) 2.5.dp.toPx() else 1.5.dp.toPx(),
-                        pathEffect = if (peer.online) null else PathEffect.dashPathEffect(floatArrayOf(7f, 6f)),
-                    )
+                val phase = phaseState.value
+                segments.forEach { (start, end, kind) ->
+                    when (kind) {
+                        MeshLineKind.Syncing -> drawLine(spoke, start, end, strokeWidth = 3.dp.toPx(), cap = StrokeCap.Round,
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 7f), -phase / 360f * 34f))
+                        MeshLineKind.Connected -> drawLine(spoke.copy(alpha = 0.65f), start, end, strokeWidth = 2.5.dp.toPx())
+                        MeshLineKind.InRange -> drawLine(line.copy(alpha = 0.6f), start, end, strokeWidth = 1.dp.toPx())
+                        MeshLineKind.Offline -> drawLine(line, start, end, strokeWidth = 1.5.dp.toPx(),
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(7f, 6f)))
+                    }
                 }
             }
-        }.single().measure(androidx.compose.ui.unit.Constraints.fixed(width, plan.height))
-        layout(width, plan.height) {
+        }.single().measure(androidx.compose.ui.unit.Constraints.fixed(width, mapHeight))
+        layout(width, mapHeight) {
             canvas.place(0, 0)
             nodes.forEachIndexed { index, node ->
-                val position = plan.positions[index]
-                node.place(position.x, position.y)
+                val (left, top) = corners.getValue(ids[index])
+                node.place(left, top)
             }
         }
     }

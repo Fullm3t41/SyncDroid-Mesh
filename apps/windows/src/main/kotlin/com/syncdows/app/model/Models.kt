@@ -17,6 +17,10 @@ data class MeshPeer(
     val lastOnlineAtMillis: Long? = null,
     val syncing: Boolean = false,
     val syncProgress: Float? = null,
+    /** This device has an open session with the peer. */
+    val connected: Boolean = false,
+    /** Other devices the peer reports a session with, and whether that session is syncing. */
+    val links: Map<String, Boolean> = emptyMap(),
 ) {
     val initials: String = name
         .trim()

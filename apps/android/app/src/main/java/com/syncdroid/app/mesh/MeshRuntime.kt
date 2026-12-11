@@ -14,6 +14,10 @@ import com.syncdroid.shared.sync.propagationFanoutTargets
 import com.syncdroid.shared.protocol.MeshSessionMessage
 import com.syncdroid.shared.diagnostics.SyncLog
 import com.syncdroid.shared.discovery.MeshLanDiscovery
+import com.syncdroid.shared.discovery.MeshLinkReport
+import com.syncdroid.shared.discovery.ReportedMeshLinks
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import com.syncdroid.shared.update.MeshUpdateCache
 import java.io.Closeable
 import java.time.ZonedDateTime
@@ -43,6 +47,8 @@ sealed interface MeshRuntimeEvent {
     data class DiscoveryWaiting(val nextWindowAtMillis: Long) : MeshRuntimeEvent
     data class DiscoveryActive(val windowEndsAtMillis: Long?) : MeshRuntimeEvent
     data class PresenceChanged(val peerIds: Set<String>) : MeshRuntimeEvent
+    /** What nearby devices report about their own sessions, for drawing the whole mesh. */
+    data class LinksReported(val reports: List<ReportedMeshLinks>) : MeshRuntimeEvent
     data class SyncStarted(val peerId: String, val peerName: String) : MeshRuntimeEvent
     data class TransferProgress(
         val peerId: String,
@@ -142,7 +148,12 @@ class MeshRuntime(
 
     private suspend fun runDiscoveryWindow(client: MeshPeerClient, port: Int, durationMillis: Long?) {
         val nsd = MeshNsdDiscovery(appContext, identity.deviceId)
-        val lan = runCatching { MeshLanDiscovery(identity.deviceId, groupId).also { it.start(port) } }.getOrNull()
+        val lan = runCatching {
+            // Sessions on this device always sync, so every connected device is also syncing.
+            MeshLanDiscovery(identity.deviceId, groupId, linkReport = {
+                activePeers.toSet().let { MeshLinkReport(connected = it, syncing = it) }
+            }).also { it.start(port) }
+        }.getOrNull()
         val initialContacted = mutableSetOf<String>()
         val loggedLanPeerIds = mutableSetOf<String>()
         var latestPeers = emptyMap<String, DiscoveredMeshPeer>()
@@ -188,6 +199,15 @@ class MeshRuntime(
                 }
             }
         }
+        val linkCollector = lan?.let { discovery ->
+            scope.launch {
+                // Reports repeat every second; pass one on only when what it says has changed.
+                discovery.linkReports
+                    .map { reports -> reports.values.map { it.copy(receivedAtMillis = 0L) }.sortedBy { it.deviceId } }
+                    .distinctUntilChanged()
+                    .collect { onEvent(MeshRuntimeEvent.LinksReported(it)) }
+            }
+        }
         val propagationWorker = scope.launch {
             for (signal in propagationSignals) {
                 delay(PROPAGATION_COALESCE_MILLIS)
@@ -227,6 +247,8 @@ class MeshRuntime(
                 peerJobs.clear()
                 peerEndpoints.clear()
                 onEvent(MeshRuntimeEvent.PresenceChanged(emptySet()))
+                linkCollector?.cancelAndJoin()
+                onEvent(MeshRuntimeEvent.LinksReported(emptyList()))
                 lan?.close()
                 nsd.close()
                 if (discovery === nsd) discovery = null

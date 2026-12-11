@@ -1,6 +1,7 @@
 package com.syncdroid.app.ui
 
 import kotlinx.coroutines.flow.combine
+import com.syncdroid.shared.discovery.meshPeerLinks
 import com.syncdroid.shared.sync.FolderTransferEntry
 import com.syncdroid.shared.ui.FileTransferCard
 import com.syncdroid.shared.ui.lastFolderTransferLabel
@@ -638,8 +639,12 @@ fun SyncDroidApp(openFoldersRequest: Int = 0) {
         compareByDescending<SaveFolder> { it.lastFileSyncMillis }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.game }
             .thenBy { it.meshFolderId },
     )
-    val peerDevices = meshDevices
-        .filter { it.deviceId != identity.deviceId && it.trustState == "TRUSTED" }
+    val trustedPeers = meshDevices.filter { it.deviceId != identity.deviceId && it.trustState == "TRUSTED" }
+    val trustedPeerIds = trustedPeers.map { it.deviceId }
+    val peerLinks = remember(trustedPeerIds, syncServiceSnapshot.linkReports) {
+        meshPeerLinks(identity.deviceId, trustedPeerIds, syncServiceSnapshot.linkReports)
+    }
+    val peerDevices = trustedPeers
         .map { device ->
             val online = device.deviceId in onlinePeerIds || device.deviceId in activeSyncPeerIds
             PeerDevice(
@@ -651,6 +656,8 @@ fun SyncDroidApp(openFoldersRequest: Int = 0) {
                 lastOnlineAtMillis = device.lastSeenAtMillis,
                 syncing = device.deviceId in activeSyncPeerIds,
                 syncProgress = syncServiceSnapshot.peerSyncProgress[device.deviceId],
+                connected = device.deviceId in activeSyncPeerIds,
+                links = peerLinks[device.deviceId].orEmpty(),
             )
         }
     val currentWifiSsid = wifiConnection.ssid.takeIf { wifiConnection.isWifiConnected }

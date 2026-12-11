@@ -364,6 +364,7 @@ class SyncForegroundService : Service() {
             is MeshRuntimeEvent.PresenceChanged -> SyncServiceController.report(
                 onlinePeerIds = event.peerIds,
             )
+            is MeshRuntimeEvent.LinksReported -> SyncServiceController.report(linkReports = event.reports)
             is MeshRuntimeEvent.SyncStarted -> {
                 activePeers[event.peerId] = event.peerName
                 peerTransferRates.remove(event.peerId)

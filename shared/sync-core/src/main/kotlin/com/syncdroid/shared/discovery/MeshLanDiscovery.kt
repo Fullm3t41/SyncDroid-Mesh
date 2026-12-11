@@ -35,11 +35,16 @@ class MeshLanDiscovery(
     private val localDeviceId: String,
     groupId: String,
     private val discoveryPort: Int = DISCOVERY_PORT,
+    /** This device's current sessions, shared with the mesh each announcement. Null shares nothing. */
+    private val linkReport: () -> MeshLinkReport? = { null },
 ) : Closeable {
     private val groupTag = meshLanGroupTag(groupId)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutablePeers = MutableStateFlow<Map<String, LanMeshPeer>>(emptyMap())
     val peers: StateFlow<Map<String, LanMeshPeer>> = mutablePeers
+    private val mutableLinkReports = MutableStateFlow<Map<String, ReportedMeshLinks>>(emptyMap())
+    /** The latest session report from each device in the mesh, by device ID. */
+    val linkReports: StateFlow<Map<String, ReportedMeshLinks>> = mutableLinkReports
     @Volatile private var advertisedPort: Int? = null
     @Volatile private var socket: DatagramSocket? = null
     private var receiveJob: Job? = null
@@ -66,6 +71,7 @@ class MeshLanDiscovery(
                     pruneExpired()
                     if (advertisedPort != null) broadcast(QUERY)
                     advertisedPort?.let { broadcast(announcement(it)) }
+                    if (advertisedPort != null) broadcastLinks()
                     delay(ANNOUNCEMENT_INTERVAL_MILLIS)
                 }
             }
@@ -84,10 +90,11 @@ class MeshLanDiscovery(
         announcementJob?.cancel()
         announcementJob = null
         mutablePeers.value = emptyMap()
+        mutableLinkReports.value = emptyMap()
     }
 
     private fun receiveLoop(activeSocket: DatagramSocket) {
-        val buffer = ByteArray(512)
+        val buffer = ByteArray(2_048)
         while (!activeSocket.isClosed) {
             try {
                 val packet = DatagramPacket(buffer, buffer.size)
@@ -96,6 +103,8 @@ class MeshLanDiscovery(
                 when {
                     message == "$QUERY|$groupTag" -> advertisedPort?.let { send(announcement(it), packet.address) }
                     message.startsWith("$ANNOUNCEMENT|") -> acceptAnnouncement(message, packet.address)
+                    // Versions without link reports ignore these: they only act on the two prefixes above.
+                    message.startsWith("${MeshLinkWire.PREFIX}|") -> acceptLinks(message)
                 }
             } catch (_: SocketTimeoutException) {
                 pruneExpired()
@@ -125,6 +134,19 @@ class MeshLanDiscovery(
         }
     }
 
+    private fun acceptLinks(message: String) {
+        val report = MeshLinkWire.decode(message, groupTag, System.currentTimeMillis()) ?: return
+        if (report.deviceId == localDeviceId || report.deviceId !in mutablePeers.value) return
+        mutableLinkReports.update { current ->
+            if (report.deviceId !in current && current.size >= MAX_PEERS) current else current + (report.deviceId to report)
+        }
+    }
+
+    private fun broadcastLinks() {
+        val report = runCatching(linkReport).getOrNull() ?: return
+        broadcast(MeshLinkWire.encode(groupTag, localDeviceId, report))
+    }
+
     private fun announcement(port: Int) = "$ANNOUNCEMENT|$groupTag|$localDeviceId|$port|$PROTOCOL_MAJOR"
     private fun broadcast(prefix: String) {
         val message = if (prefix == QUERY) "$QUERY|$groupTag" else prefix
@@ -138,6 +160,7 @@ class MeshLanDiscovery(
     private fun pruneExpired() {
         val cutoff = System.currentTimeMillis() - PEER_EXPIRY_MILLIS
         mutablePeers.update { current -> current.filterValues { it.lastSeenAtMillis >= cutoff } }
+        mutableLinkReports.update { current -> current.filterValues { it.receivedAtMillis >= cutoff } }
     }
 
     @Synchronized
