@@ -37,7 +37,7 @@
           PerMachine="no"
           Permanent="yes"
           Vital="yes"
-          InstallCommand="--machine-install --install-path &quot;[InstallFolder]&quot; --log &quot;[WixBundleLog].preflight.log&quot; --quiet" />
+          InstallCommand="--machine-install --install-path &quot;[InstallFolder]&quot; --log &quot;[WixBundleLog].preflight.log&quot; --ui-auto" />
       <MsiPackage
           Id="SyncDowsMsi"
           SourceFile="$(var.MsiPath)"

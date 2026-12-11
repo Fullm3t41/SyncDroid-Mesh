@@ -40,10 +40,12 @@ if ($LASTEXITCODE -ne 0) {
 $migrationHelper = Join-Path $bundleBuildDirectory "SyncDowsInstallPreflight.exe"
 $migrationSource = Join-Path $PSScriptRoot "installer\PreserveUserData.cs"
 & $csharpCompiler /nologo /target:winexe /optimize+ /reference:System.Windows.Forms.dll `
+    /reference:System.Drawing.dll /reference:System.Management.dll `
     "/win32icon:$iconFile" "/out:$migrationHelper" $migrationSource
 if ($LASTEXITCODE -ne 0) {
     throw "Install preflight helper compilation failed with exit code $LASTEXITCODE"
 }
+& (Join-Path $PSScriptRoot "installer\tests\Test-PreflightClosesApp.ps1") -Compiler $csharpCompiler -Preflight $migrationHelper
 
 $migrationTestRoot = Join-Path $bundleBuildDirectory ("migration test ' " + [Guid]::NewGuid().ToString("N"))
 $migrationTestSource = Join-Path $migrationTestRoot "source"
