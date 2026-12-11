@@ -524,6 +524,13 @@ class MeshRuntime(
         }
     }
 
+    suspend fun setKeepOtherCopiesOnLocalDelete(folderId: String, keep: Boolean) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        aheadOfSync {
+            store.setKeepOtherCopiesOnLocalDelete(folderId, identity.deviceId, keep)
+            refresh(if (keep) "Files deleted outside the app stay on other devices" else "Files deleted outside the app are deleted on every device")
+        }
+    }
+
     suspend fun deleteManagedFile(folderId: String, relativePath: String, allDevices: Boolean) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         aheadOfSync {
             val engine = FileSyncEngine(store, identity, requireNotNull(store.profile()))

@@ -1226,6 +1226,25 @@ fun SyncDroidApp(openFoldersRequest: Int = 0) {
                         onFilesChanged = { SyncServiceController.requestRefresh(context) },
                         onBack = { openFolderContentsId = null },
                         modifier = Modifier.padding(scaffoldPadding),
+                        loadRemovedPaths = {
+                            val excluded = folderExceptions.locallyActivePaths(folder.meshFolderId)
+                            database.syncDao().fileVersions(folder.meshFolderId)
+                                .filter { !it.deleted && it.relativePath in excluded }
+                                .mapTo(mutableSetOf()) { it.relativePath }
+                        },
+                        onDeleteRemovedEverywhere = { path ->
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                com.syncdroid.app.cloud.CloudTransferGate.userAction {
+                                    val binding = requireNotNull(database.syncDao().getBinding(folder.meshFolderId, identity.deviceId))
+                                    fileHistory.deleteFromAllDevices(binding, listOf(path), notOnThisDevice = setOf(path))
+                                    // Gone everywhere now, so a file later created at this path may sync again.
+                                    folderExceptions.undo(folder.meshFolderId, path)
+                                }
+                            }
+                        },
+                        onAllowSyncAgain = { path ->
+                            fileHistory.allowFileSyncAgain(folder.meshFolderId, path, folderExceptions)
+                        },
                     )
                 }
             } else if (folderSettingsId != null) {
@@ -2486,7 +2505,7 @@ private fun FolderSettingsScreen(
                         icon = Icons.Rounded.Folder,
                         title = "Overwrite only",
                         detail = if (folder.overwriteOnly) {
-                            "Deleted files become exceptions; other copies are kept"
+                            "Files deleted outside the app are removed from this device only; other copies are kept. Renames and moves still sync."
                         } else {
                             "Deletes are synced to other devices and cloud storage"
                         },

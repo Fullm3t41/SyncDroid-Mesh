@@ -303,6 +303,7 @@ fun FoldersScreen(
     loadManagedFiles: suspend (String) -> List<com.syncdows.app.mesh.ManagedFile>,
     onDeleteFile: suspend (String, String, Boolean) -> Unit,
     onRestoreFile: suspend (String, String) -> Unit,
+    onKeepOtherCopiesChanged: (String, Boolean) -> Unit = { _, _ -> },
     activeFolders: Set<String> = emptySet(),
     liveDetails: @Composable (MeshFolder) -> Unit = {},
     recentDetails: @Composable (MeshFolder) -> Unit = {},
@@ -388,7 +389,7 @@ fun FoldersScreen(
                                 androidx.compose.runtime.key(folder.folderId) {
                                     MeshFolderCard(
                                         folder, cloudPolicy, onConfigureFolder, onDeclineFolder,
-                                        onOpenFolder, onCloudFolderChanged, { manageFolder = it },
+                                        onOpenFolder, onCloudFolderChanged, onKeepOtherCopiesChanged, { manageFolder = it },
                                         liveDetails, recentDetails,
                                     )
                                 }
@@ -428,6 +429,33 @@ private fun FolderGuideSection(title: String, body: String) {
     }
 }
 
+/** Per-folder switch for what a delete made outside the app means; on by default. */
+@Composable
+internal fun KeepOtherCopiesRow(folder: MeshFolder, onChanged: (String, Boolean) -> Unit) {
+    val keep = folder.keepOtherCopiesOnLocalDelete
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onChanged(folder.folderId, !keep) }
+            .padding(vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text("Keep other copies when deleted here", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            Text(
+                if (keep) {
+                    "Deleting a file outside the app removes it from this PC only. Renames and moves still sync. Use Manage files to delete it from all devices."
+                } else {
+                    "Deleting a file outside the app deletes it on every device"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(checked = keep, onCheckedChange = { onChanged(folder.folderId, it) })
+    }
+}
+
 @Composable
 private fun MeshFolderCard(
     folder: MeshFolder,
@@ -436,6 +464,7 @@ private fun MeshFolderCard(
     onDecline: (MeshFolder) -> Unit,
     onOpenFolder: (MeshFolder) -> Unit,
     onCloudFolderChanged: (String, Boolean) -> Unit,
+    onKeepOtherCopiesChanged: (String, Boolean) -> Unit,
     onManageFiles: (MeshFolder) -> Unit,
     liveDetails: @Composable (MeshFolder) -> Unit,
     recentDetails: @Composable (MeshFolder) -> Unit,
@@ -493,6 +522,10 @@ private fun MeshFolderCard(
                     { enabled -> onCloudFolderChanged(folder.folderId, enabled) }
                 } else null,
             )
+        }
+        if (folder.bindingState == LocalFolderBindingState.CONFIGURED) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            KeepOtherCopiesRow(folder, onKeepOtherCopiesChanged)
         }
         Spacer(Modifier.height(14.dp))
         androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(9.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -120,7 +120,16 @@ class FileHistoryRepository(
             }
         }
 
-    suspend fun deleteFromAllDevices(binding: LocalFolderBindingEntity, paths: List<String>, permanent: Boolean = false) {
+    /**
+     * @param notOnThisDevice paths already removed from this device only; there is no local copy to archive,
+     * so they are only marked deleted for the other devices.
+     */
+    suspend fun deleteFromAllDevices(
+        binding: LocalFolderBindingEntity,
+        paths: List<String>,
+        permanent: Boolean = false,
+        notOnThisDevice: Set<String> = emptySet(),
+    ) {
         require(paths.isNotEmpty()) { "Select a file" }
         for (path in paths.distinct()) {
             database.withTransaction {
@@ -128,7 +137,9 @@ class FileHistoryRepository(
                 if (version.deleted) return@withTransaction
                 val state = requireNotNull(syncDao.folderIndexState(binding.folderId, localDeviceId))
                 val now = System.currentTimeMillis()
-                if (permanent) {
+                if (path in notOnThisDevice) {
+                    if (permanent) purgeRecoveries(binding.folderId, path)
+                } else if (permanent) {
                     fileApplier(binding, com.syncdroid.shared.sync.ExpectedFileContent(version.contentSha256)).delete(path)
                     purgeRecoveries(binding.folderId, path)
                 } else deleteWithRecovery(binding, listOf(version), localDeviceId, now)

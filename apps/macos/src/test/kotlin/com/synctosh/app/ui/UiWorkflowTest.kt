@@ -148,6 +148,46 @@ class UiWorkflowTest {
         runOnIdle { assertEquals(recent, removed) }
     }
 
+    @Test fun fileRemovedFromThisDeviceCanBeDeletedFromAllDevicesByLongPressOrRightClick() = runComposeUiTest {
+        val removed = com.synctosh.app.mesh.ManagedFile("saves/old.sav", null, "Odin2 Mini",
+            onThisDevice = false, removedFromThisDevice = true)
+        val deleted = mutableListOf<Pair<String, Boolean>>()
+        val restored = mutableListOf<String>()
+        setContent { ReviewSurface {
+            ManageFilesDialog("Game saves", { listOf(removed) }, { path, all -> deleted += path to all },
+                { restored += it }, {})
+        } }
+        onNodeWithText("Removed from this device · other devices keep it").assertIsDisplayed()
+
+        // A long press opens the usual delete confirmation; only the mesh-wide choice applies.
+        onNodeWithText("old.sav").performTouchInput { longClick() }
+        onNodeWithText("Delete from this device").assertIsNotEnabled()
+        onNodeWithText("Cancel").performClick()
+        runOnIdle { assertTrue(deleted.isEmpty()) }
+
+        // Right-click offers the same, plus allowing it to sync here again.
+        onNodeWithText("old.sav").performMouseInput { rightClick() }
+        onNodeWithText("Allow syncing again").assertExists()
+        onNodeWithText("Delete from all devices…").performClick()
+        onNodeWithText("Delete from all devices").performClick()
+        runOnIdle { assertEquals(listOf("saves/old.sav" to true), deleted) }
+    }
+
+    @Test fun folderSwitchChoosesWhetherOutsideDeletesKeepOtherCopies() = runComposeUiTest {
+        var keep by mutableStateOf(true)
+        val changes = mutableListOf<Pair<String, Boolean>>()
+        setContent { ReviewSurface {
+            KeepOtherCopiesRow(MeshFolder("saves", "group", "Game saves", emptyList(), emptyList(), "odin",
+                LocalFolderBindingState.CONFIGURED, "/saves", keepOtherCopiesOnLocalDelete = keep)) { id, value ->
+                changes += id to value; keep = value
+            }
+        } }
+        onNodeWithText("removes it from this", substring = true).assertIsDisplayed()
+        onNode(isToggleable()).assertIsOn().performClick()
+        onNodeWithText("Deleting a file outside the app deletes it on every device").assertIsDisplayed()
+        runOnIdle { assertEquals(listOf("saves" to false), changes) }
+    }
+
     @Test fun removingADeviceIsDiscoverableAndRequiresConfirmation() = runComposeUiTest {
         var removed: String? = null
         setContent { ReviewSurface {

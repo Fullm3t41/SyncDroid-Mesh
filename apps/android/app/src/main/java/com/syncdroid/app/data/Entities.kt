@@ -106,8 +106,10 @@ data class SyncFolderEntity(
     val includePatternsJson: String,
     val excludePatternsJson: String,
     val enabled: Boolean,
+    // The SQL default is kept for schema compatibility; the app always writes a value and new folders
+    // default to OVERWRITE_ONLY (a file deleted outside the app is removed from this device only).
     @ColumnInfo(defaultValue = "'PROPAGATE'")
-    val deletionPolicy: String = "PROPAGATE",
+    val deletionPolicy: String = "OVERWRITE_ONLY",
     val createdByDeviceId: String,
     val versionVectorJson: String,
     val createdAtMillis: Long,

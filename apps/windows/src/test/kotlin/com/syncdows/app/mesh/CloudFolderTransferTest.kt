@@ -249,6 +249,7 @@ class CloudFolderTransferTest {
         Fixture().use { f ->
             f.rootsA.forEach { Files.writeString(it.resolve("save.dat"), "initial") }
             f.folders.forEach { f.runA(it.folderId); f.runB(it.folderId) }
+            f.sb.setKeepOtherCopiesOnLocalDelete(f.folders[1].folderId, f.b.deviceId, false)
             Files.delete(f.rootsB[1].resolve("save.dat"))
             f.runB(f.folders[1].folderId)
             val bEngine = FileSyncEngine(f.sb, f.b, f.sb.profile()!!)
