@@ -1426,7 +1426,9 @@ fun FileHistoryScreen(
                                             Text(if (busy) "Working…" else "Recover")
                                         }
                                     }
-                                    (event.recoverableUntilMillis ?: 0) <= nowMillis -> Text(
+                                    // A deletion made on this device never had a recovery copy: only one that
+                                    // had a window can have run out of it.
+                                    event.recoverableUntilMillis?.let { it <= nowMillis } == true -> Text(
                                         "30-day recovery window expired",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,

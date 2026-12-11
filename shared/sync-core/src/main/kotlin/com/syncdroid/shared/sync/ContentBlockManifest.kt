@@ -34,6 +34,7 @@ object ContentBlockManifestBuilder {
                 if (read > 0) count += read
             }
             if (count == 0) break
+            LocalWorkPulse.beat()
             wholeDigest.update(buffer, 0, count)
             val digest = MessageDigest.getInstance("SHA-256").digest(buffer.copyOf(count)).toHex()
             blocks += ContentBlock(index++, offset, count, digest)

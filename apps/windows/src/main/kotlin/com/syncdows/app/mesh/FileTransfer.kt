@@ -45,6 +45,7 @@ class AtomicFileApplier(
                     if (count > 0) {
                         output.write(buffer, 0, count)
                         digest.update(buffer, 0, count)
+                        com.syncdroid.shared.sync.LocalWorkPulse.beat()
                     }
                 }
                 output.fd.sync()

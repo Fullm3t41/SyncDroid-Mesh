@@ -6,6 +6,7 @@ package com.syncdows.app
  * launched as a separate process only while its window is open.
  */
 fun main(args: Array<String>) {
+    com.syncdroid.shared.diagnostics.SyncLog.install(com.syncdows.app.platform.WindowsAppPaths.syncLog)
     if (UI_ARGUMENT in args) {
         runSyncDowsUi(args)
     } else {

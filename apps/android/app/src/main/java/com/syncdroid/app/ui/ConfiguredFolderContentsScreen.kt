@@ -241,7 +241,12 @@ fun ConfiguredFolderContentsScreen(
         AlertDialog(
             onDismissRequest = { if (!removing) showPermanentDeleteDialog = false },
             title = { Text("Permanently delete from all devices?") },
-            text = { Text("Delete ${selectedPaths.size} selected file(s) and their SyncDroid recovery copies on every device’s next sync? This cannot be undone through File history. Independently edited copies require conflict review. All devices need this app version; cloud-provider backups or trash may remain.") },
+            text = {
+                Column {
+                    Text("Delete ${selectedPaths.size} selected file(s) and their SyncDroid recovery copies on every device’s next sync? This cannot be undone through File history. Independently edited copies require conflict review. All devices need this app version; cloud-provider backups or trash may remain.")
+                    if (removing) RemovingIndicator()
+                }
+            },
             confirmButton = {
                 TextButton(enabled = !removing, onClick = { removeSelected(exclude = false, everywhere = true, permanent = true) }) {
                     Text("Delete permanently", color = MaterialTheme.colorScheme.error)
@@ -265,6 +270,7 @@ fun ConfiguredFolderContentsScreen(
                             modifier = Modifier.padding(top = 10.dp),
                         )
                     }
+                    if (removing) RemovingIndicator()
                 }
             },
             confirmButton = {
@@ -287,6 +293,18 @@ fun ConfiguredFolderContentsScreen(
             },
         )
     }
+}
+
+/** Shown in a delete dialog while its buttons are disabled, so the wait does not look like a hang. */
+@Composable
+private fun RemovingIndicator() {
+    Text(
+        "Removing…",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(top = 14.dp),
+    )
+    androidx.compose.material3.LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
 }
 
 @Composable

@@ -23,6 +23,39 @@ data class StablePeerProof(
     }
 }
 
+/**
+ * The peer skips empty frames, so it can be sent one as a keep-alive during slow local work.
+ * Versions without this treat an empty frame as a broken message and fail the sync.
+ */
+const val PEER_CAPABILITY_KEEP_ALIVE = "ka"
+
+/** What this version of the apps can do beyond the original version 2 session protocol. */
+val LOCAL_PEER_CAPABILITIES: Set<String> = setOf(PEER_CAPABILITY_KEEP_ALIVE)
+
+private const val CAPABILITY_MARK = ';'
+private val CAPABILITY_NAME = Regex("[a-z0-9-]{1,16}")
+
+/**
+ * Builds the proof's nonce field with this device's capabilities appended.
+ *
+ * The proof is exchanged before anything else and every version checks it field for field, so it
+ * has no room for a new field. The nonce is the exception: it is signed, but no version has ever
+ * looked inside it. Capabilities therefore travel after the random part, set off by a character
+ * Base64 never produces. A version that knows nothing of them sees a longer nonce and carries on.
+ */
+fun stablePeerProofNonce(randomBase64: String, capabilities: Set<String> = LOCAL_PEER_CAPABILITIES): String {
+    require(CAPABILITY_MARK !in randomBase64) { "The random part of a nonce must be plain Base64" }
+    require(capabilities.all(CAPABILITY_NAME::matches)) { "Capability names are short lowercase words" }
+    return if (capabilities.isEmpty()) randomBase64
+    else randomBase64 + CAPABILITY_MARK + capabilities.sorted().joinToString(",")
+}
+
+/** The capabilities the peer that made this proof announced; empty for versions that predate them. */
+val StablePeerProof.capabilities: Set<String>
+    get() = nonceBase64.substringAfter(CAPABILITY_MARK, "")
+        .split(',')
+        .filterTo(mutableSetOf(), CAPABILITY_NAME::matches)
+
 object StablePeerProofWireCodec {
     fun encode(value: StablePeerProof): ByteArray = ByteArrayOutputStream().use { bytes ->
         DataOutputStream(bytes).use { output ->

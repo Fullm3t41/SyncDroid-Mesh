@@ -2,6 +2,9 @@ package com.syncdroid.app.sync
 
 import com.syncdroid.shared.sync.isSyncIgnoredPath
 import com.syncdroid.app.storage.SyncFilterRules
+import com.syncdroid.shared.sync.ContentBlockManifest
+import com.syncdroid.shared.sync.ContentBlockManifestBuilder
+import com.syncdroid.shared.sync.ScanHashCache
 import java.io.File
 import java.io.FileInputStream
 
@@ -23,6 +26,8 @@ class DirectFolderScanner {
         rootDirectory: File,
         rules: SyncFilterRules,
         excludedRelativePaths: Set<String> = emptySet(),
+        cache: ScanHashCache? = null,
+        blockLists: ScannedBlockLists? = null,
     ): List<FileManifestEntry> {
         val root = rootDirectory.canonicalFile
         require(root.isDirectory) { "Sync root is not a readable directory" }
@@ -38,17 +43,37 @@ class DirectFolderScanner {
             .filter { (relativePath) ->
                 relativePath !in excludedRelativePaths && !isSyncIgnoredPath(relativePath) && rules.shouldSync(relativePath)
             }
-            .map { (relativePath, file) -> stableEntry(relativePath, file) }
+            .map { (relativePath, file) -> stableEntry(relativePath, file, cache, blockLists) }
             .sortedBy(FileManifestEntry::relativePath)
             .toList()
     }
 
-    private fun stableEntry(relativePath: String, file: File): FileManifestEntry {
+    private fun stableEntry(
+        relativePath: String,
+        file: File,
+        cache: ScanHashCache?,
+        blockLists: ScannedBlockLists?,
+    ): FileManifestEntry {
         repeat(MAX_HASH_ATTEMPTS) {
+            val startedAtMillis = System.currentTimeMillis()
             val sizeBefore = file.length()
             val modifiedBefore = file.lastModified()
-            val hash = FileInputStream(file).buffered().use(FileHasher::sha256)
+            cache?.reusableHash(relativePath, sizeBefore, modifiedBefore)?.let { known ->
+                return FileManifestEntry(relativePath, sizeBefore, modifiedBefore, known)
+            }
+            // A file large enough to be sent in blocks needs a block list as well as its hash. Both
+            // come from this one read; working the list out later means reading the file twice.
+            val blocks = if (blockLists != null && sizeBefore >= ContentBlockManifestBuilder.RESUMABLE_THRESHOLD_BYTES) {
+                try {
+                    FileInputStream(file).use { ContentBlockManifestBuilder.build(sizeBefore, it) }
+                } catch (_: IllegalArgumentException) {
+                    return@repeat // The size changed while it was read; read it again.
+                }
+            } else null
+            val hash = blocks?.contentSha256 ?: FileInputStream(file).buffered().use(FileHasher::sha256)
             if (sizeBefore == file.length() && modifiedBefore == file.lastModified()) {
+                blocks?.let { blockLists?.offer(relativePath, it) }
+                cache?.record(relativePath, sizeBefore, modifiedBefore, hash, startedAtMillis)
                 return FileManifestEntry(
                     relativePath = relativePath,
                     sizeBytes = sizeBefore,
@@ -63,4 +88,22 @@ class DirectFolderScanner {
     private companion object {
         const val MAX_HASH_ATTEMPTS = 2
     }
+}
+
+/**
+ * Block lists worked out while a scan read its files, kept until the scan is saved. Bounded: a
+ * folder with more blocks than [maxBlocks] keeps the first ones, and the rest are worked out when
+ * a peer is first told about those files, as all of them used to be.
+ */
+class ScannedBlockLists(private val maxBlocks: Int = 200_000) {
+    private val lists = LinkedHashMap<String, ContentBlockManifest>()
+    private var blockCount = 0
+
+    fun offer(relativePath: String, blocks: ContentBlockManifest) {
+        if (blockCount + blocks.blocks.size > maxBlocks) return
+        lists.put(relativePath, blocks)?.let { blockCount -= it.blocks.size }
+        blockCount += blocks.blocks.size
+    }
+
+    fun all(): Map<String, ContentBlockManifest> = lists
 }

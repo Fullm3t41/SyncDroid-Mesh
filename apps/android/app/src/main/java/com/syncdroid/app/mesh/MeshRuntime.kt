@@ -12,6 +12,7 @@ import com.syncdroid.shared.sync.MeshRouteCandidate
 import com.syncdroid.shared.sync.initialMeshFanoutTargets
 import com.syncdroid.shared.sync.propagationFanoutTargets
 import com.syncdroid.shared.protocol.MeshSessionMessage
+import com.syncdroid.shared.diagnostics.SyncLog
 import com.syncdroid.shared.discovery.MeshLanDiscovery
 import com.syncdroid.shared.update.MeshUpdateCache
 import java.io.Closeable
@@ -252,17 +253,21 @@ class MeshRuntime(
         peerJobs[peer.deviceId] = scope.launch {
             val startedAtMillis = System.currentTimeMillis()
             var collisions = 0
+            val failureKey = "connect:${peer.deviceId}"
             do {
                 if (peer.deviceId in activePeers) break
                 // A colliding session that won the race may already have synced with this peer.
                 if ((lastSessionAtMillis[peer.deviceId] ?: 0L) >= startedAtMillis) break
                 val endpoint = peerEndpoints[peer.deviceId] ?: peer
+                var sessionStarted = false
                 val attempt = runCatching {
                     client.connect(endpoint.address, endpoint.port).use { connection ->
                         StablePeerAuthenticator(database, identity, groupId).authenticate(connection)
                         require(connection.peer.deviceId == peer.deviceId) {
                             "NSD identity does not match mesh identity"
                         }
+                        sessionStarted = true
+                        SyncLog.clearRepeating(failureKey)
                         runSessionOnce(connection, outbound = true)
                     }
                 }
@@ -272,6 +277,14 @@ class MeshRuntime(
                         Log.d(TAG, "Peer ${peer.deviceId.take(8)} already has a session; retrying after collision backoff")
                     } else {
                         Log.w(TAG, "Could not connect to ${peer.deviceId.take(8)} at ${endpoint.address.hostAddress}:${endpoint.port}", error)
+                        // A failed session is logged where it failed; this covers not reaching the peer at all.
+                        if (!sessionStarted) {
+                            SyncLog.warnRepeating(
+                                failureKey,
+                                "Could not connect to ${peerDisplayName(peer.deviceId)} at ${endpoint.address.hostAddress}:${endpoint.port}",
+                                error,
+                            )
+                        }
                     }
                 }
                 val connected = attempt.isSuccess
@@ -321,11 +334,12 @@ class MeshRuntime(
             if (outbound) throw PeerSessionBusyException()
             return
         }
-        val peerName = database.meshDao().getDevice(groupId, connection.peer.deviceId)?.displayName
-            ?: connection.peer.deviceId.take(8)
+        val peerName = peerDisplayName(connection.peer.deviceId)
         var filesSynced = false
+        val startedAtNanos = System.nanoTime()
+        fun elapsed() = "%.1f s".format(java.util.Locale.ROOT, (System.nanoTime() - startedAtNanos) / 1_000_000_000.0)
         try {
-            onEvent(MeshRuntimeEvent.SyncStarted(connection.peer.deviceId, peerName))
+            SyncLog.info("Sync with $peerName started (${if (outbound) "this device connected" else "peer connected"})")
             val incomingTransferred = AtomicLong(0L)
             val incomingTotal = AtomicLong(0L)
             val currentRate = AtomicLong(0L)
@@ -359,6 +373,10 @@ class MeshRuntime(
                     incomingTransferred.addAndGet(bytes)
                     publishTransferProgress()
                 },
+                // The app is told a sync has started only now. A peer that is busy declines here, and
+                // this device then retries every few seconds; announcing each attempt made the Sync
+                // screen flicker between "Sync in progress" and the last sync time until it got through.
+                onPeerAnswered = { onEvent(MeshRuntimeEvent.SyncStarted(connection.peer.deviceId, peerName)) },
             )
             val result = session.runFiles(connection)
             lastSessionAtMillis[connection.peer.deviceId] = System.currentTimeMillis()
@@ -389,20 +407,37 @@ class MeshRuntime(
                 result.storageWarning,
             ))
             filesSynced = true
+            SyncLog.info(
+                "Sync with $peerName completed in ${elapsed()}: ${result.appliedChangeCount} changes applied" +
+                    (result.storageWarning?.let { ", storage warning" } ?: "") +
+                    (result.storageBlockedFolderIds.takeIf { it.isNotEmpty() }?.let { ", ${it.size} folders blocked by storage" } ?: ""),
+            )
             session.exchangeUpdates(connection)
         } catch (error: PeerSessionBusyException) {
             Log.d(TAG, "Concurrent session with $peerName was superseded")
+            SyncLog.info(
+                if (error is SyncPausedForFileActionException) {
+                    "Sync with $peerName paused after ${elapsed()} so a file change made in the app could be saved; it will be retried"
+                } else {
+                    "Sync with $peerName stepped aside after ${elapsed()}: another session with it is running or it is busy"
+                },
+            )
             onEvent(MeshRuntimeEvent.SyncInterrupted(connection.peer.deviceId, peerName))
             throw error
         } catch (error: CancellationException) {
-            if (!filesSynced) onEvent(MeshRuntimeEvent.SyncInterrupted(connection.peer.deviceId, peerName))
+            if (!filesSynced) {
+                SyncLog.warn("Sync with $peerName interrupted after ${elapsed()}: background sync stopped before it finished")
+                onEvent(MeshRuntimeEvent.SyncInterrupted(connection.peer.deviceId, peerName))
+            }
             throw error
         } catch (error: Throwable) {
             if (filesSynced) {
                 // Files are already in sync; only the optional update exchange that follows ended early.
                 Log.w(TAG, "Update exchange with $peerName ended early", error)
+                SyncLog.warn("Update exchange with $peerName ended early after ${elapsed()}", error)
             } else {
                 Log.e(TAG, "Mesh sync with $peerName failed", error)
+                SyncLog.error("Sync with $peerName failed after ${elapsed()}", error)
                 onEvent(MeshRuntimeEvent.SyncFailed(
                     connection.peer.deviceId,
                     peerName,
@@ -414,6 +449,9 @@ class MeshRuntime(
             synchronized(sessionStateLock) { activePeers.remove(connection.peer.deviceId) }
         }
     }
+
+    private suspend fun peerDisplayName(deviceId: String): String =
+        database.meshDao().getDevice(groupId, deviceId)?.displayName ?: deviceId.take(8)
 
     override fun close() {
         closeRequested.set(true)
