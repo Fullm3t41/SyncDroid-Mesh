@@ -231,7 +231,7 @@ internal fun MeshDiagram(
             val (left, top, nodeWidthPx) = corners.getValue(id)
             return Offset(left + nodeWidthPx / 2f, (top + if (id == LOCAL_NODE_ID) localCircle else peerCircle).toFloat())
         }
-        val segments = lines.map { Triple(centre(it.from), centre(it.to), it.kind) }
+        val segments = if (web.onGrid) emptyList() else lines.map { Triple(centre(it.from), centre(it.to), it.kind) }
         val canvas = subcompose("connections") {
             Canvas(Modifier) {
                 val phase = phaseState.value

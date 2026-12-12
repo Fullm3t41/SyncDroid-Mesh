@@ -67,7 +67,10 @@ internal class MeshWebLayout {
         this.fallback = null
         (x.keys - ids).toList().forEach { x.remove(it); y.remove(it); vx.remove(it); vy.remove(it) }
         nodes.forEachIndexed { index, node -> if (node.id !in x) place(index, node) }
-        if (keepGrid) useFallback()
+        // With room for only one box across, a web is a tall column with lines running through
+        // the boxes, so a window that narrow gets the tidy grid instead.
+        val columns = (width - gap) / (nodes.maxOf { it.width } + gap)
+        if (keepGrid || (nodes.size > 2 && columns < 2)) useFallback()
         return true
     }
 
@@ -179,6 +182,9 @@ internal class MeshWebLayout {
     }
 
     fun mapHeight(): Int = fallback?.height ?: height
+
+    /** The map is showing the grid, where lines would run through the boxes, so none are drawn. */
+    val onGrid: Boolean get() = fallback != null
 
     internal fun overlaps(): Boolean {
         for (i in nodes.indices) for (j in 0 until i) {

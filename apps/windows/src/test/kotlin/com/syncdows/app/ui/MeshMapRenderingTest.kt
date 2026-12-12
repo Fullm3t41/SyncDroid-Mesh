@@ -20,7 +20,15 @@ class MeshMapRenderingTest {
                             LocalMeshView("Living room Windows gaming computer", (0 until 8).map { index ->
                                 MeshPeer("device-$index", listOf("Bedroom handheld gaming device", "Galaxy Fold 5", "Office desktop computer", "A very long device name that must wrap completely")[index % 4],
                                     online = index % 3 != 0, lastOnlineAtMillis = 1788540000000L,
-                                    syncing = index == 1, syncProgress = if (index == 1) 0.63f else null)
+                                    syncing = index == 1, syncProgress = if (index == 1) 0.63f else null,
+                                    connected = index == 1 || index == 2,
+                                    // A small web between other devices: 2-4-5 and 5-7, with 4-5 syncing.
+                                    links = mapOf(
+                                        2 to mapOf("device-4" to false),
+                                        4 to mapOf("device-2" to false, "device-5" to true),
+                                        5 to mapOf("device-4" to true, "device-7" to false),
+                                        7 to mapOf("device-5" to false),
+                                    )[index].orEmpty())
                             }, {})
                         }
                     }
