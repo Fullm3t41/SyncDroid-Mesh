@@ -145,6 +145,7 @@ fun SyncScreen(
     onStartMesh: () -> Unit,
     onJoinMesh: () -> Unit,
     fileTransfers: Map<String, LiveFileTransfer> = emptyMap(),
+    deviceIcon: String? = null,
 ) {
     val deviceNames = peers.associate { it.deviceId to it.name }
     val syncing = busy || fileTransfers.isNotEmpty() || peers.any { it.syncing }
@@ -177,14 +178,14 @@ fun SyncScreen(
                 }
                 item {
                     Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.Top) {
-                        LocalMeshView(deviceName, peers, onRenameDevice, Modifier.weight(1f).testTag("sync-device-web"))
+                        LocalMeshView(deviceName, peers, onRenameDevice, currentDeviceIcon = deviceIcon, modifier = Modifier.weight(1f).testTag("sync-device-web"))
                         ActiveFoldersSummary(folders, fileTransfers, deviceNames, Modifier.weight(1f).testTag("sync-active-folders"))
                     }
                 }
             } else {
                 item { MeshStatusCard(meshName, peers) }
                 item { SyncMetrics(peers, folders) }
-                item { LocalMeshView(deviceName, peers, onRenameDevice) }
+                item { LocalMeshView(deviceName, peers, onRenameDevice, currentDeviceIcon = deviceIcon) }
                 item { ActiveFoldersSummary(folders, fileTransfers, deviceNames) }
             }
         }
@@ -559,6 +560,7 @@ fun DevicesScreen(
     onRemoveDevice: (String) -> Unit,
     onLeaveMesh: () -> Unit,
     hasMesh: Boolean,
+    deviceIcon: String? = null,
 ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth >= WIDE_SCREEN_BREAKPOINT
@@ -575,7 +577,7 @@ fun DevicesScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            item { LocalMeshView(deviceName, peers, onRenameDevice) }
+            item { LocalMeshView(deviceName, peers, onRenameDevice, currentDeviceIcon = deviceIcon) }
             item {
                 if (wide) {
                     Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.Top) {

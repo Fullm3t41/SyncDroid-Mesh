@@ -65,6 +65,8 @@ internal data class DiagramPeer(
     val connected: Boolean = online,
     /** Other devices the peer has a session with, and whether that session is syncing. */
     val links: Map<String, Boolean> = emptyMap(),
+    /** The [MeshDeviceIcon] key the peer picked, or null for its initials. */
+    val icon: String? = null,
 )
 
 internal enum class MeshLineKind { Syncing, Connected, InRange, Offline }
@@ -115,6 +117,8 @@ internal fun MeshDiagram(
     peers: List<DiagramPeer>,
     onRenameCurrentDevice: () -> Unit,
     modifier: Modifier = Modifier,
+    /** The [MeshDeviceIcon] key this device picked, or null for its initials. */
+    currentDeviceIcon: String? = null,
 ) {
     val surface = MaterialTheme.colorScheme.surfaceVariant
     val line = MaterialTheme.colorScheme.outline
@@ -152,7 +156,7 @@ internal fun MeshDiagram(
         val compact = width < COMPACT_BELOW.dp.roundToPx()
         val nodeWidth = minOf((if (compact) 120 else 128).dp.roundToPx(), (width - padding * 2).coerceAtLeast(1))
         val nodes = subcompose("devices") {
-            if (compact) CompactLocalNode(currentDevice, onRenameCurrentDevice, hub, spoke) else Column(
+            if (compact) CompactLocalNode(currentDevice, currentDeviceIcon, onRenameCurrentDevice, hub, spoke) else Column(
                 Modifier.combinedClickable(onClick = {}, onLongClick = onRenameCurrentDevice, onLongClickLabel = "Rename this device"),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
@@ -163,9 +167,9 @@ internal fun MeshDiagram(
                     border = androidx.compose.foundation.BorderStroke(3.dp, spoke),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
-                        Text(currentDevice.trim().split(Regex("\\s+"))
-                            .filter(String::isNotBlank).take(2)
-                            .joinToString("") { it.first().uppercase() }.ifBlank { "?" },
+                        val glyph = MeshDeviceIcon.of(currentDeviceIcon)
+                        if (glyph != null) MeshDeviceGlyph(glyph, MaterialTheme.colorScheme.surface, 30.dp)
+                        else Text(meshInitials(currentDevice),
                             color = MaterialTheme.colorScheme.surface,
                             style = MaterialTheme.typography.titleLarge)
                     }
@@ -196,7 +200,10 @@ internal fun MeshDiagram(
                         }
                         Surface(Modifier.size(40.dp), color = if (peer.online) spoke else MaterialTheme.colorScheme.surface, shape = CircleShape) {
                             Box(contentAlignment = Alignment.Center) {
-                                Text(peer.initials, color = if (peer.online) MaterialTheme.colorScheme.onSecondary else MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelLarge)
+                                val ink = if (peer.online) MaterialTheme.colorScheme.onSecondary else MaterialTheme.colorScheme.onSurfaceVariant
+                                val glyph = MeshDeviceIcon.of(peer.icon)
+                                if (glyph != null) MeshDeviceGlyph(glyph, ink, 24.dp)
+                                else Text(peer.initials, color = ink, style = MaterialTheme.typography.labelLarge)
                             }
                         }
                     }
@@ -279,7 +286,7 @@ internal fun MeshDiagram(
 }
 
 @Composable
-private fun CompactLocalNode(name: String, onRename: () -> Unit, hub: Color, spoke: Color) {
+private fun CompactLocalNode(name: String, icon: String?, onRename: () -> Unit, hub: Color, spoke: Color) {
     Column(
         Modifier
             .combinedClickable(onClick = {}, onLongClick = onRename, onLongClickLabel = "Rename this device")
@@ -293,8 +300,10 @@ private fun CompactLocalNode(name: String, onRename: () -> Unit, hub: Color, spo
             border = androidx.compose.foundation.BorderStroke(2.dp, spoke),
         ) {
             Box(contentAlignment = Alignment.Center) {
+                val glyph = MeshDeviceIcon.of(icon)
                 // Sized in dp, not sp, so large text sizes do not clip the initials inside the circle.
-                Text(initialsOf(name), color = MaterialTheme.colorScheme.surface, style = MaterialTheme.typography.titleSmall,
+                if (glyph != null) MeshDeviceGlyph(glyph, MaterialTheme.colorScheme.surface, 23.dp)
+                else Text(meshInitials(name), color = MaterialTheme.colorScheme.surface, style = MaterialTheme.typography.titleSmall,
                     fontSize = with(LocalDensity.current) { 15.dp.toSp() }, maxLines = 1, softWrap = false)
             }
         }
@@ -331,9 +340,11 @@ private fun CompactPeerNode(peer: DiagramPeer, phaseState: State<Float>, line: C
             }
             Surface(Modifier.size(26.dp), color = if (peer.online) spoke else MaterialTheme.colorScheme.surface, shape = CircleShape) {
                 Box(contentAlignment = Alignment.Center) {
-                    Text(peer.initials, style = MaterialTheme.typography.labelSmall, fontSize = with(LocalDensity.current) { 10.dp.toSp() },
-                        maxLines = 1, softWrap = false,
-                        color = if (peer.online) MaterialTheme.colorScheme.onSecondary else MaterialTheme.colorScheme.onSurfaceVariant)
+                    val ink = if (peer.online) MaterialTheme.colorScheme.onSecondary else MaterialTheme.colorScheme.onSurfaceVariant
+                    val glyph = MeshDeviceIcon.of(peer.icon)
+                    if (glyph != null) MeshDeviceGlyph(glyph, ink, 17.dp)
+                    else Text(peer.initials, style = MaterialTheme.typography.labelSmall, fontSize = with(LocalDensity.current) { 10.dp.toSp() },
+                        maxLines = 1, softWrap = false, color = ink)
                 }
             }
         }
@@ -389,10 +400,6 @@ private fun MeshPill(name: String, detail: String?, emphasised: Boolean) {
         }
     }
 }
-
-private fun initialsOf(name: String) = name.trim().split(Regex("\\s+"))
-    .filter(String::isNotBlank).take(2)
-    .joinToString("") { it.first().uppercase() }.ifBlank { "?" }
 
 /**
  * How long ago an offline device was last seen, in a few characters ("5m", "3h", "4d", "2w",

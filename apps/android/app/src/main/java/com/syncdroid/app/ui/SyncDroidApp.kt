@@ -7,6 +7,8 @@ import com.syncdroid.shared.ui.FileTransferCard
 import com.syncdroid.shared.ui.lastFolderTransferLabel
 import com.syncdroid.shared.ui.FolderLiveTransfers
 import com.syncdroid.shared.ui.FolderTransferHistory
+import com.syncdroid.shared.ui.MeshDeviceIconPicker
+import com.syncdroid.shared.ui.meshInitials
 import com.syncdroid.shared.sync.LiveFileTransfer
 import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.rememberUpdatedState
@@ -187,6 +189,7 @@ import com.syncdroid.app.mesh.AndroidDeviceIdentity
 import com.syncdroid.app.mesh.ChatAttachmentStore
 import com.syncdroid.app.mesh.LocalFolderBindingState
 import com.syncdroid.app.mesh.LocalDeviceNameStore
+import com.syncdroid.app.mesh.deviceIconBook
 import com.syncdroid.app.mesh.LocalMeshProfileStore
 import com.syncdroid.app.mesh.MembershipEvent
 import com.syncdroid.app.mesh.MeshFolderRepository
@@ -430,6 +433,7 @@ fun SyncDroidApp(openFoldersRequest: Int = 0) {
     var folderBeingConfiguredId by rememberSaveable { mutableStateOf<String?>(null) }
     var showRenameDevice by rememberSaveable { mutableStateOf(false) }
     var renameDeviceDraft by rememberSaveable { mutableStateOf("") }
+    var iconDraft by rememberSaveable { mutableStateOf<String?>(null) }
     var leavingMesh by remember { mutableStateOf(false) }
     var dismissedWifiSuggestionSsid by rememberSaveable { mutableStateOf<String?>(null) }
     var observedWifiSuggestionSsid by rememberSaveable { mutableStateOf<String?>(null) }
@@ -464,6 +468,8 @@ fun SyncDroidApp(openFoldersRequest: Int = 0) {
     var meshIdentityError by remember { mutableStateOf<String?>(null) }
     val deviceNameStore = remember(context) { LocalDeviceNameStore(context) }
     var localDeviceName by rememberSaveable { mutableStateOf(deviceNameStore.load()) }
+    val iconBook = remember(context) { deviceIconBook(context) }
+    var localDeviceIcon by remember { mutableStateOf(iconBook.ownIcon()) }
     val notifications = remember(context) { SyncNotificationCenter(context) }
     val syncStatusStore = remember(context) { SyncStatusStore(context) }
     val syncServiceSnapshot by SyncServiceController.snapshot.collectAsState()
@@ -644,6 +650,8 @@ fun SyncDroidApp(openFoldersRequest: Int = 0) {
     val peerLinks = remember(trustedPeerIds, syncServiceSnapshot.linkReports) {
         meshPeerLinks(identity.deviceId, trustedPeerIds, syncServiceSnapshot.linkReports)
     }
+    // The background service keeps the icons it hears and bumps the revision when one changes.
+    val peerIcons = remember(syncServiceSnapshot.iconRevision) { iconBook.peerIcons() }
     val peerDevices = trustedPeers
         .map { device ->
             val online = device.deviceId in onlinePeerIds || device.deviceId in activeSyncPeerIds
@@ -658,6 +666,7 @@ fun SyncDroidApp(openFoldersRequest: Int = 0) {
                 syncProgress = syncServiceSnapshot.peerSyncProgress[device.deviceId],
                 connected = device.deviceId in activeSyncPeerIds,
                 links = peerLinks[device.deviceId].orEmpty(),
+                icon = peerIcons[device.deviceId],
             )
         }
     val currentWifiSsid = wifiConnection.ssid.takeIf { wifiConnection.isWifiConnected }
@@ -1314,6 +1323,7 @@ fun SyncDroidApp(openFoldersRequest: Int = 0) {
                         },
                         currentDeviceName = localDeviceName,
                         syncAllowed = syncAllowed,
+                        currentDeviceIcon = localDeviceIcon,
                         wifiGateEnabled = wifiPolicy.requireApprovedWifi,
                         currentSsid = wifiConnection.ssid,
                         peers = peerDevices,
@@ -1322,6 +1332,7 @@ fun SyncDroidApp(openFoldersRequest: Int = 0) {
                         onReviewConflicts = { openConflictReview() },
                         onRenameCurrentDevice = {
                             renameDeviceDraft = localDeviceName
+                            iconDraft = localDeviceIcon
                             showRenameDevice = true
                         },
                         onSyncNow = { SyncServiceController.requestRefresh(context) },
@@ -1367,6 +1378,7 @@ fun SyncDroidApp(openFoldersRequest: Int = 0) {
                     )
                     MainTab.Devices -> DevicesScreen(
                         localDeviceName = localDeviceName,
+                        localDeviceIcon = localDeviceIcon,
                         devices = peerDevices,
                         onPairDevice = {
                             pairingOffer = PairingCodes.create()
@@ -1493,9 +1505,9 @@ fun SyncDroidApp(openFoldersRequest: Int = 0) {
         if (showRenameDevice) {
             AlertDialog(
                 onDismissRequest = { showRenameDevice = false },
-                title = { Text("Update device name") },
+                title = { Text("Update this device") },
                 text = {
-                    Column {
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
                         Text("This nickname identifies the device throughout your trusted mesh.")
                         Spacer(Modifier.height(12.dp))
                         OutlinedTextField(
@@ -1504,16 +1516,23 @@ fun SyncDroidApp(openFoldersRequest: Int = 0) {
                             label = { Text("Device name") },
                             singleLine = true,
                         )
+                        Spacer(Modifier.height(16.dp))
+                        MeshDeviceIconPicker(iconDraft, meshInitials(renameDeviceDraft), onSelect = { iconDraft = it })
                     }
                 },
                 confirmButton = {
+                    val nameChanged = renameDeviceDraft.isNotBlank() && renameDeviceDraft.trim() != localDeviceName
+                    val iconChanged = iconDraft != localDeviceIcon
                     TextButton(
                         onClick = {
-                            updateLocalDeviceName(renameDeviceDraft)
+                            if (nameChanged) updateLocalDeviceName(renameDeviceDraft)
+                            if (iconChanged) {
+                                runCatching { iconBook.setOwnIcon(iconDraft) }
+                                localDeviceIcon = iconBook.ownIcon()
+                            }
                             showRenameDevice = false
                         },
-                        enabled = renameDeviceDraft.isNotBlank() &&
-                            renameDeviceDraft.trim() != localDeviceName,
+                        enabled = renameDeviceDraft.isNotBlank() && (nameChanged || iconChanged),
                     ) { Text("Update") }
                 },
                 dismissButton = {
@@ -2188,6 +2207,7 @@ internal fun SyncScreen(
     onSyncNow: () -> Unit,
     onPairDevice: () -> Unit,
     modifier: Modifier = Modifier,
+    currentDeviceIcon: String? = null,
 ) {
     val liveFolders = fileTransfers.values.mapNotNullTo(mutableSetOf()) { it.folderId }
     val configured = folders.filter { it.status != SaveStatus.Configure && it.status != SaveStatus.Declined }
@@ -2250,6 +2270,7 @@ internal fun SyncScreen(
                     currentDevice = currentDeviceName,
                     peers = peers,
                     onCurrentDeviceLongPress = onRenameCurrentDevice,
+                    currentDeviceIcon = currentDeviceIcon,
                 )
             }
         }
@@ -2589,6 +2610,7 @@ internal fun DevicesScreen(
     onLeaveMesh: () -> Unit,
     leavingMesh: Boolean,
     modifier: Modifier = Modifier,
+    localDeviceIcon: String? = null,
 ) {
     var devicePendingRemoval by remember { mutableStateOf<PeerDevice?>(null) }
     var showLeaveConfirmation by rememberSaveable { mutableStateOf(false) }
@@ -2608,6 +2630,7 @@ internal fun DevicesScreen(
                 LocalMesh(
                     currentDevice = localDeviceName,
                     peers = devices,
+                    currentDeviceIcon = localDeviceIcon,
                 )
             }
         }

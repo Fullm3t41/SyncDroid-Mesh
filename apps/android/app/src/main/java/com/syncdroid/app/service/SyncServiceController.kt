@@ -19,6 +19,8 @@ data class SyncServiceSnapshot(
     val onlinePeerIds: Set<String> = emptySet(),
     /** What nearby devices report about their own sessions. */
     val linkReports: List<ReportedMeshLinks> = emptyList(),
+    /** Goes up each time a device picks a new map icon, which the device icon book then holds. */
+    val iconRevision: Int = 0,
     val peerSyncProgress: Map<String, Float?> = emptyMap(),
     val fileTransfers: Map<String, LiveFileTransfer> = emptyMap(),
     val syncRevision: Int = 0,
@@ -105,6 +107,7 @@ object SyncServiceController {
         activePeerIds: Set<String>? = null,
         onlinePeerIds: Set<String>? = null,
         linkReports: List<ReportedMeshLinks>? = null,
+        iconsChanged: Boolean = false,
         peerSyncProgress: Map<String, Float?>? = null,
         fileTransfers: Map<String, LiveFileTransfer>? = null,
         syncCompleted: Boolean = false,
@@ -119,6 +122,7 @@ object SyncServiceController {
                 activePeerIds = activePeerIds ?: current.activePeerIds,
                 onlinePeerIds = onlinePeerIds ?: current.onlinePeerIds,
                 linkReports = linkReports ?: current.linkReports,
+                iconRevision = current.iconRevision + if (iconsChanged) 1 else 0,
                 peerSyncProgress = peerSyncProgress ?: current.peerSyncProgress,
                 fileTransfers = fileTransfers ?: current.fileTransfers,
                 syncRevision = current.syncRevision + if (syncCompleted) 1 else 0,

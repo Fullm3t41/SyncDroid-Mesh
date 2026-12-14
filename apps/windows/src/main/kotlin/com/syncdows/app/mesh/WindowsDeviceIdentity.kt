@@ -1,5 +1,6 @@
 package com.syncdows.app.mesh
 
+import com.syncdows.app.platform.WindowsAccount
 import com.syncdows.app.platform.WindowsAppPaths
 import java.math.BigInteger
 import java.nio.file.AtomicMoveNotSupportedException
@@ -12,6 +13,8 @@ import java.nio.file.attribute.AclEntryPermission
 import java.nio.file.attribute.AclEntryType
 import java.nio.file.attribute.AclFileAttributeView
 import java.nio.file.attribute.PosixFilePermission
+import java.nio.file.attribute.UserPrincipal
+import java.nio.file.attribute.UserPrincipalLookupService
 import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.KeyStore
@@ -156,7 +159,20 @@ class WindowsDeviceIdentity(
 
         fun defaultIdentityPath(): Path = WindowsAppPaths.identity
 
-        private fun enforceOwnerOnlyPermissions(path: Path) {
+        /**
+         * The account SyncDows runs as, whether or not it was started as administrator, or null
+         * if Windows can't name it; callers then keep the file's owner as before.
+         */
+        internal fun currentWindowsUser(lookup: UserPrincipalLookupService): UserPrincipal? =
+            // Looked up once: on a domain laptop away from the network a lookup can take seconds.
+            cachedUser.getOrPut(lookup) {
+                val account = WindowsAccount.current() ?: return null
+                runCatching { lookup.lookupPrincipalByName(account.qualifiedName) }.getOrNull() ?: return null
+            }
+
+        private val cachedUser = java.util.concurrent.ConcurrentHashMap<UserPrincipalLookupService, UserPrincipal>()
+
+        internal fun enforceOwnerOnlyPermissions(path: Path) {
             val windows = System.getProperty("os.name").startsWith("Windows", ignoreCase = true)
             runCatching {
                 if (windows) {
@@ -167,12 +183,17 @@ class WindowsDeviceIdentity(
                             LinkOption.NOFOLLOW_LINKS,
                         ),
                     ) { "Windows ACLs are unavailable" }
-                    val ownerOnly = AclEntry.newBuilder()
+                    // The signed-in user, not the file's owner: a copy of SyncDows run as
+                    // administrator creates files owned by the Administrators group, and an
+                    // owner-only file would then be unreadable when SyncDows starts normally.
+                    val user = currentWindowsUser(path.fileSystem.userPrincipalLookupService) ?: view.owner
+                    if (view.owner != user) runCatching { view.owner = user }
+                    val userOnly = AclEntry.newBuilder()
                         .setType(AclEntryType.ALLOW)
-                        .setPrincipal(view.owner)
+                        .setPrincipal(user)
                         .setPermissions(EnumSet.allOf(AclEntryPermission::class.java))
                         .build()
-                    view.acl = listOf(ownerOnly)
+                    view.acl = listOf(userOnly)
                 } else {
                     Files.setPosixFilePermissions(path, OWNER_READ_WRITE)
                 }

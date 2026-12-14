@@ -18,8 +18,10 @@ import com.syncdroid.shared.sync.MeshRouteCandidate
 import com.syncdroid.shared.sync.initialMeshFanoutTargets
 import com.syncdroid.shared.sync.propagationFanoutTargets
 import com.syncdroid.shared.update.MeshUpdateCache
+import com.syncdroid.shared.discovery.DeviceIconBook
 import com.syncdroid.shared.discovery.MeshLanDiscovery
 import com.syncdroid.shared.discovery.MeshLinkReport
+import com.syncdroid.shared.protocol.DeviceIconAnnouncement
 import com.syncdroid.shared.discovery.ReportedMeshLinks
 import com.syncdroid.shared.discovery.meshPeerLinks
 import com.syncdroid.shared.cloud.CloudProvider
@@ -67,6 +69,8 @@ data class MeshRuntimeState(
     val localDeviceId: String = "",
     val profile: MeshProfile? = null,
     val peers: List<MeshPeer> = emptyList(),
+    /** The map icon this device picked, or null for its initials. */
+    val deviceIcon: String? = null,
     val folders: List<MeshFolder> = emptyList(),
     val chatMessages: List<MeshChatMessage> = emptyList(),
     val fileHistory: List<FileHistoryEvent> = emptyList(),
@@ -96,7 +100,9 @@ class MeshRuntime(
     private val lanMeshPeers = MutableStateFlow<Map<String, DiscoveredPeer>>(emptyMap())
     /** What the other devices report about their own sessions, for drawing the whole mesh. */
     private val lanLinkReports = MutableStateFlow<Map<String, ReportedMeshLinks>>(emptyMap())
-    private val mutableState = MutableStateFlow(MeshRuntimeState())
+    /** This device's map icon and the ones other devices picked; the window and the worker share it. */
+    private val deviceIcons = DeviceIconBook({ preferences.deviceIcons }, { preferences.deviceIcons = it })
+    private val mutableState = MutableStateFlow(MeshRuntimeState(deviceIcon = deviceIcons.ownIcon()))
     val state: StateFlow<MeshRuntimeState> = mutableState.asStateFlow()
     private val mutableFileTransfers = MutableStateFlow<Map<String, LiveFileTransfer>>(emptyMap())
     val fileTransfers = mutableFileTransfers.asStateFlow()
@@ -417,6 +423,21 @@ class MeshRuntime(
             refresh("Device name updated across the mesh")
             connectToAvailablePeers(profile, discoveredPeers().values, initiatorOrdering = false)
         }.onFailure(::report)
+    }
+
+    /** Picks the icon this device shows on every device's map; null goes back to initials. */
+    fun setDeviceIcon(icon: String?) = scope.launch {
+        runCatching {
+            deviceIcons.setOwnIcon(icon)
+            mutableState.update { it.copy(deviceIcon = deviceIcons.ownIcon()) }
+        }.onFailure(::report)
+    }
+
+    /** Keeps an icon another trusted device signed, and redraws the map if any changed. */
+    private fun acceptDeviceIcon(profile: MeshProfile, heard: DeviceIconAnnouncement) {
+        val record = store.devices(profile.groupId).firstOrNull { it.trusted && it.deviceId == heard.deviceId }
+        val key = record?.let { runCatching { decodePublicKey(it.identityPublicKeyBase64) }.getOrNull() }
+        if (deviceIcons.accept(heard, identity.deviceId, key)) refreshPeers(discoveredPeers())
     }
 
     fun removeDevice(deviceId: String) = scope.launch {
@@ -827,6 +848,7 @@ class MeshRuntime(
             localDeviceId = identity.deviceId,
             profile = profile,
             peers = peers,
+            deviceIcon = deviceIcons.ownIcon(),
             folders = profile?.let { store.folders(it.groupId, identity.deviceId) }.orEmpty(),
             chatMessages = profile?.let { store.chatMessages(it.groupId) }.orEmpty(),
             fileHistory = store.fileHistory(),
@@ -849,6 +871,7 @@ class MeshRuntime(
         }
         val trusted = store.devices(profile.groupId).filter { it.trusted && it.deviceId != identity.deviceId }
         val links = peerLinks(lanLinkReports.value, trusted.map { it.deviceId })
+        val icons = deviceIcons.peerIcons()
         return trusted
             .map { device ->
                 val live = discovered[device.deviceId]
@@ -862,6 +885,7 @@ class MeshRuntime(
                     syncProgress = sessionProgress[device.deviceId],
                     connected = device.deviceId in activeSessions,
                     links = links[device.deviceId].orEmpty(),
+                    icon = icons[device.deviceId],
                 )
             }
     }
@@ -901,7 +925,9 @@ class MeshRuntime(
         runCatching {
             MeshLanDiscovery(identity.deviceId, profile.groupId, linkReport = {
                 MeshLinkReport(connected = activeSessions.toSet(), syncing = syncingPeers.toSet())
-            })
+            }, iconAnnouncement = {
+                deviceIcons.ownAnnouncement(profile.groupId, identity.deviceId, identity::sign)
+            }, onIconHeard = { heard -> scope.launch { acceptDeviceIcon(profile, heard) } })
         }.getOrNull()?.let { lan ->
             meshLanDiscovery = lan
             meshLanCollector = scope.launch {

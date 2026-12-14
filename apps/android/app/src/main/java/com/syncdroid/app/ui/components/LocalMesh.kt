@@ -12,9 +12,10 @@ fun LocalMesh(
     peers: List<PeerDevice>,
     onCurrentDeviceLongPress: () -> Unit = {},
     modifier: Modifier = Modifier,
+    currentDeviceIcon: String? = null,
 ) {
     MeshDiagram(
-        currentDevice, peers.map { DiagramPeer(it.name, it.initials, it.online, it.lastOnlineAtMillis, it.syncing, it.syncProgress, it.deviceId, it.connected, it.links) },
-        onCurrentDeviceLongPress, modifier,
+        currentDevice, peers.map { DiagramPeer(it.name, it.initials, it.online, it.lastOnlineAtMillis, it.syncing, it.syncProgress, it.deviceId, it.connected, it.links, it.icon) },
+        onCurrentDeviceLongPress, modifier, currentDeviceIcon,
     )
 }
