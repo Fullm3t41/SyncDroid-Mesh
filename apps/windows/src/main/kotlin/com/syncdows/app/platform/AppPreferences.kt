@@ -50,6 +50,13 @@ class AppPreferences {
             else preferences.put(KEY_DEVICE_NAME, value.trim())
         }
 
+    /** This device's map icon and the icons heard from other devices, as a DeviceIconBook keeps them. */
+    var deviceIcons: String?
+        get() = preferences.get(KEY_DEVICE_ICONS, null)
+        set(value) {
+            if (value.isNullOrEmpty()) preferences.remove(KEY_DEVICE_ICONS) else preferences.put(KEY_DEVICE_ICONS, value)
+        }
+
     var launchAtLogin: Boolean
         get() = preferences.getBoolean(KEY_LAUNCH_AT_LOGIN, false)
         set(value) = preferences.putBoolean(KEY_LAUNCH_AT_LOGIN, value)
@@ -139,6 +146,7 @@ class AppPreferences {
         const val KEY_DISCOVERY_WINDOW = "discovery_window_seconds"
         const val KEY_ALWAYS_ON_DISCOVERY = "always_on_discovery"
         const val KEY_DEVICE_NAME = "device_name"
+        const val KEY_DEVICE_ICONS = "device_icons"
         const val KEY_LAUNCH_AT_LOGIN = "launch_at_login"
         const val KEY_NO_BACKGROUND_SERVICE = "no_background_service"
         const val KEY_CLOUD_SYNC_SCOPE = "cloud_sync_scope"

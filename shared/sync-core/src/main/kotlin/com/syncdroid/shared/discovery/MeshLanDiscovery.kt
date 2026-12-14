@@ -10,6 +10,7 @@ import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.Base64
+import com.syncdroid.shared.protocol.DeviceIconAnnouncement
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -33,10 +34,18 @@ data class LanMeshPeer(
 /** UDP broadcast fallback for devices whose DNS-SD implementation is unavailable or unreliable. */
 class MeshLanDiscovery(
     private val localDeviceId: String,
-    groupId: String,
+    private val groupId: String,
     private val discoveryPort: Int = DISCOVERY_PORT,
     /** This device's current sessions, shared with the mesh each announcement. Null shares nothing. */
     private val linkReport: () -> MeshLinkReport? = { null },
+    /** This device's signed map icon, shared with the mesh each announcement. Null shares nothing. */
+    private val iconAnnouncement: () -> DeviceIconAnnouncement? = { null },
+    /**
+     * Called with each map icon heard from a device in range, on the receive thread, so keep it
+     * short. Signatures are not checked here: the app checks them against the device's trusted
+     * key before keeping one.
+     */
+    private val onIconHeard: (DeviceIconAnnouncement) -> Unit = {},
 ) : Closeable {
     private val groupTag = meshLanGroupTag(groupId)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -45,6 +54,7 @@ class MeshLanDiscovery(
     private val mutableLinkReports = MutableStateFlow<Map<String, ReportedMeshLinks>>(emptyMap())
     /** The latest session report from each device in the mesh, by device ID. */
     val linkReports: StateFlow<Map<String, ReportedMeshLinks>> = mutableLinkReports
+    private val iconFilter = DeviceIconFilter()
     @Volatile private var advertisedPort: Int? = null
     @Volatile private var socket: DatagramSocket? = null
     private var receiveJob: Job? = null
@@ -72,6 +82,7 @@ class MeshLanDiscovery(
                     if (advertisedPort != null) broadcast(QUERY)
                     advertisedPort?.let { broadcast(announcement(it)) }
                     if (advertisedPort != null) broadcastLinks()
+                    if (advertisedPort != null) broadcastIcon()
                     delay(ANNOUNCEMENT_INTERVAL_MILLIS)
                 }
             }
@@ -91,6 +102,7 @@ class MeshLanDiscovery(
         announcementJob = null
         mutablePeers.value = emptyMap()
         mutableLinkReports.value = emptyMap()
+        iconFilter.clear()
     }
 
     private fun receiveLoop(activeSocket: DatagramSocket) {
@@ -105,6 +117,7 @@ class MeshLanDiscovery(
                     message.startsWith("$ANNOUNCEMENT|") -> acceptAnnouncement(message, packet.address)
                     // Versions without link reports ignore these: they only act on the two prefixes above.
                     message.startsWith("${MeshLinkWire.PREFIX}|") -> acceptLinks(message)
+                    message.startsWith("${DeviceIconWire.PREFIX}|") -> acceptIcon(message)
                 }
             } catch (_: SocketTimeoutException) {
                 pruneExpired()
@@ -140,6 +153,17 @@ class MeshLanDiscovery(
         mutableLinkReports.update { current ->
             if (report.deviceId !in current && current.size >= MAX_PEERS) current else current + (report.deviceId to report)
         }
+    }
+
+    private fun acceptIcon(message: String) {
+        val heard = DeviceIconWire.decode(message, groupTag, groupId) ?: return
+        if (heard.deviceId == localDeviceId || heard.deviceId !in mutablePeers.value) return
+        if (iconFilter.admit(heard, System.currentTimeMillis())) runCatching { onIconHeard(heard) }
+    }
+
+    private fun broadcastIcon() {
+        val announcement = runCatching(iconAnnouncement).getOrNull() ?: return
+        broadcast(DeviceIconWire.encode(groupTag, announcement))
     }
 
     private fun broadcastLinks() {

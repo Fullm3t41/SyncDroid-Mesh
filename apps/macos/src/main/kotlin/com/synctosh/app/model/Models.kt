@@ -21,6 +21,8 @@ data class MeshPeer(
     val connected: Boolean = false,
     /** Other devices the peer reports a session with, and whether that session is syncing. */
     val links: Map<String, Boolean> = emptyMap(),
+    /** The map icon the peer picked, or null for its initials. */
+    val icon: String? = null,
 ) {
     val initials: String = name
         .trim()
