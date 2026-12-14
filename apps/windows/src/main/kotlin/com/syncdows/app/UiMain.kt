@@ -17,6 +17,7 @@ import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import com.syncdows.app.mesh.MeshRuntime
 import com.syncdows.app.platform.AppPreferences
+import com.syncdows.app.platform.IdentityAccessRepair
 import com.syncdows.app.platform.UpdateConfig
 import com.syncdows.app.platform.WindowsAppPaths
 import com.syncdows.app.platform.WindowsDeviceName
@@ -33,6 +34,7 @@ import kotlinx.coroutines.withContext
 
 internal fun runSyncDowsUi(args: Array<String>) {
     val workerEndpoint = WorkerEndpoint.fromEnvironmentOrArguments(args)
+    if (!IdentityAccessRepair.ensureAccessible()) return
     application {
         val preferences = remember { AppPreferences() }
         val updateService = remember {

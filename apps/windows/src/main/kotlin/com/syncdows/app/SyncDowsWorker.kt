@@ -8,6 +8,7 @@ import com.syncdows.app.mesh.discoveryIntervalLabel
 import com.syncdows.app.mesh.discoveryWindowLabel
 import com.syncdows.app.model.MeshPeer
 import com.syncdows.app.platform.AppPreferences
+import com.syncdows.app.platform.IdentityAccessRepair
 import com.syncdows.app.platform.UpdateConfig
 import com.syncdows.app.platform.WindowsAppPaths
 import com.syncdows.app.platform.WindowsDeviceName
@@ -77,6 +78,12 @@ internal class SyncDowsWorker(private val arguments: Array<String>) : Closeable 
             return
         }
         racedWorker?.deleteIfCurrent()
+        // Without its identity SyncDows would close with no message, so offer the repair first.
+        if (!IdentityAccessRepair.ensureAccessible()) {
+            acquiredLock.close()
+            instanceLock = null
+            return
+        }
 
         val server = WorkerControlServer(onCommand = ::handleCommand)
         controlServer = server
