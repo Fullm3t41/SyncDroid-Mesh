@@ -253,7 +253,7 @@ class MeshSyncSession(
                             if (plan.remote.purgeRecovery) {
                                 applier.delete(plan.relativePath)
                                 fileHistory.purgeRecoveries(folderId, plan.relativePath)
-                            } else if (before != null && !before.deleted) fileHistory.deleteWithRecovery(binding, listOf(before), publisher.deviceId)
+                            } else if (before != null && !before.deleted) fileHistory.deleteWithRecovery(binding, listOf(before), publisher.deviceId, skipMissing = true)
                             else applier.delete(plan.relativePath)
                         } else {
                             check(storageCapacity.warningForIncomingFile(binding, plan.remote.sizeBytes, lowStorageApprovals) == null) {
@@ -549,6 +549,7 @@ class MeshSyncSession(
                                 binding = binding,
                                 versions = listOf(localBefore),
                                 sourceDeviceId = plan.remote.originDeviceId.ifBlank { remoteDeviceId },
+                                skipMissing = true,
                             )
                         } else {
                             applier.delete(plan.relativePath)

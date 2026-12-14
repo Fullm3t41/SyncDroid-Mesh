@@ -68,6 +68,10 @@ fun ConfiguredFolderContentsScreen(
     onFilesChanged: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    /** Indexed files removed from this device only (for example deleted outside the app); other devices keep them. */
+    loadRemovedPaths: suspend () -> Set<String> = { emptySet() },
+    onDeleteRemovedEverywhere: suspend (String) -> Unit = {},
+    onAllowSyncAgain: suspend (String) -> Unit = {},
 ) {
     val context = LocalContext.current
     val sourceResult = remember(folder.path) { runCatching { configuredFolderSource(context, folder.path) } }
@@ -82,15 +86,38 @@ fun ConfiguredFolderContentsScreen(
     var showDeleteDialog by remember { mutableStateOf(false) }
     var showPermanentDeleteDialog by remember { mutableStateOf(false) }
     var removing by remember { mutableStateOf(false) }
+    var removedPaths by remember(folder.meshFolderId) { mutableStateOf<Set<String>>(emptySet()) }
+    var removedTarget by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(currentDirectory, refreshKey, source) {
         if (source == null) return@LaunchedEffect
         entries = null
+        var leftEmptyFolder = false
         runCatching {
-            withContext(Dispatchers.IO) { source.list(currentDirectory) } to loadVersions()
-        }.onSuccess { (listed, indexed) ->
+            val removed = loadRemovedPaths()
+            val listed = withContext(Dispatchers.IO) {
+                runCatching { source.list(currentDirectory) }.getOrElse { failure ->
+                    // A folder that now holds only files removed from this device no longer exists on disk.
+                    when {
+                        removed.any { it.startsWith("$currentDirectory/") } -> emptyList()
+                        // Gone from disk with nothing removed left in it (its last removed file was just dealt with): go up.
+                        currentDirectory.isNotBlank() -> {
+                            leftEmptyFolder = true
+                            emptyList()
+                        }
+                        else -> throw failure
+                    }
+                }
+            }
+            Triple(listed, loadVersions(), removed)
+        }.onSuccess { (listed, indexed, removed) ->
+            if (leftEmptyFolder) {
+                currentDirectory = parentFolderPath(currentDirectory)
+                return@LaunchedEffect
+            }
             entries = listed
             versions = indexed.associateBy(FileVersionEntity::relativePath)
+            removedPaths = removed
             error = null
         }.onFailure {
             entries = emptyList()
@@ -179,7 +206,7 @@ fun ConfiguredFolderContentsScreen(
                         style = MaterialTheme.typography.titleMedium,
                     )
                     Text(
-                        "Hold a file to select it. Hold the bin to permanently delete the selection across all devices. Synced from identifies the device that made the latest edit.",
+                        "Hold a file to select it. Hold the bin to permanently delete the selection across all devices. Synced from identifies the device that made the latest edit. Hold a removed file to delete it from all devices.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -196,7 +223,8 @@ fun ConfiguredFolderContentsScreen(
             when (val visibleEntries = entries) {
                 null -> item { Text("Loading…", modifier = Modifier.padding(20.dp)) }
                 else -> {
-                    if (visibleEntries.isEmpty() && error == null) {
+                    val removedEntries = removedEntriesIn(currentDirectory, removedPaths, visibleEntries)
+                    if (visibleEntries.isEmpty() && removedEntries.isEmpty() && error == null) {
                         item {
                             Text(
                                 "This folder is empty.",
@@ -229,6 +257,24 @@ fun ConfiguredFolderContentsScreen(
                                 ),
                         ) {
                             FolderContentRow(entry, versions[entry.relativePath], deviceNames)
+                        }
+                        HorizontalDivider(modifier = Modifier.padding(start = 68.dp))
+                    }
+                    items(removedEntries, key = { "removed:${it.relativePath}" }) { entry ->
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .combinedClickable(
+                                    enabled = !removing,
+                                    onClickLabel = if (entry.isDirectory) "Open ${entry.name}" else null,
+                                    onLongClickLabel = if (entry.isDirectory) null else "Delete ${entry.name} from all devices",
+                                    onClick = {
+                                        if (entry.isDirectory && selectedPaths.isEmpty()) currentDirectory = entry.relativePath
+                                    },
+                                    onLongClick = { if (!entry.isDirectory) removedTarget = entry.relativePath },
+                                ),
+                        ) {
+                            RemovedContentRow(entry, versions[entry.relativePath], deviceNames)
                         }
                         HorizontalDivider(modifier = Modifier.padding(start = 68.dp))
                     }
@@ -292,6 +338,100 @@ fun ConfiguredFolderContentsScreen(
                 TextButton(onClick = { showDeleteDialog = false }, enabled = !removing) { Text("Cancel") }
             },
         )
+    }
+
+    removedTarget?.let { path ->
+        fun act(action: suspend (String) -> Unit, failure: String) {
+            scope.launch {
+                removing = true
+                runCatching { action(path) }
+                    .onSuccess { refreshKey++; onFilesChanged() }
+                    .onFailure { error = it.message ?: failure }
+                removedTarget = null
+                removing = false
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { if (!removing) removedTarget = null },
+            title = { Text("Delete ${path.substringAfterLast('/')} from all devices?") },
+            text = {
+                Column {
+                    Text("This file was removed from this device only, so other devices still have it.")
+                    Text(
+                        "Delete from all devices applies on each device’s next sync, including cloud sync, even in overwrite-only folders. Independently edited copies need conflict review. Recovery copies are kept for 30 days.",
+                        modifier = Modifier.padding(top = 10.dp),
+                    )
+                    if (removing) RemovingIndicator()
+                }
+            },
+            confirmButton = {
+                Column(horizontalAlignment = Alignment.End) {
+                    TextButton(onClick = { act(onDeleteRemovedEverywhere, "Could not delete this file") }, enabled = !removing) {
+                        Text("Delete from all devices", color = MaterialTheme.colorScheme.error)
+                    }
+                    TextButton(onClick = { act(onAllowSyncAgain, "Could not allow syncing again") }, enabled = !removing) {
+                        Text("Allow syncing again")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { removedTarget = null }, enabled = !removing) { Text("Cancel") }
+            },
+        )
+    }
+}
+
+/** A file removed from this device only, or a folder that now holds only such files. */
+internal data class RemovedFolderEntry(val name: String, val relativePath: String, val isDirectory: Boolean)
+
+/**
+ * The removed-from-this-device entries to show in [currentDirectory]: its own removed files, plus a folder for
+ * each subfolder that no longer exists on disk but still holds removed files. Anything [listed] on disk wins.
+ */
+internal fun removedEntriesIn(
+    currentDirectory: String,
+    removedPaths: Set<String>,
+    listed: List<ConfiguredFolderEntry>,
+): List<RemovedFolderEntry> {
+    val prefix = if (currentDirectory.isBlank()) "" else "$currentDirectory/"
+    val listedNames = listed.mapTo(mutableSetOf(), ConfiguredFolderEntry::name)
+    val files = mutableListOf<RemovedFolderEntry>()
+    val folders = sortedSetOf<String>()
+    for (path in removedPaths) {
+        if (!path.startsWith(prefix)) continue
+        val rest = path.removePrefix(prefix)
+        val name = rest.substringBefore('/')
+        if (name.isBlank() || name in listedNames) continue
+        if ('/' in rest) folders += name else files += RemovedFolderEntry(name, path, isDirectory = false)
+    }
+    return folders.map { RemovedFolderEntry(it, prefix + it, isDirectory = true) } + files.sortedBy { it.name.lowercase() }
+}
+
+@Composable
+private fun RemovedContentRow(entry: RemovedFolderEntry, version: FileVersionEntity?, deviceNames: Map<String, String>) {
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            if (entry.isDirectory) Icons.Rounded.Folder else Icons.Rounded.InsertDriveFile,
+            contentDescription = null,
+            modifier = Modifier.size(28.dp),
+            tint = muted.copy(alpha = 0.5f),
+        )
+        Spacer(Modifier.width(20.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(entry.name, style = MaterialTheme.typography.titleSmall, color = muted)
+            Text(
+                if (entry.isDirectory) "Holds files removed from this device" else "Removed from this device · other devices keep it",
+                style = MaterialTheme.typography.bodySmall,
+                color = muted,
+            )
+            if (!entry.isDirectory) {
+                Text("Synced from: ${editorName(version, deviceNames)}", style = MaterialTheme.typography.bodySmall, color = muted)
+            }
+        }
     }
 }
 

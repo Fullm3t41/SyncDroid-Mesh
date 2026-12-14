@@ -265,6 +265,12 @@ fun SyncToshApp(
                                     cloudPolicy = cloudPolicy.withFolderEnabled(folderId, enabled)
                                     preferences.cloudSyncPolicy = cloudPolicy
                                 },
+                                onKeepOtherCopiesChanged = { folderId, keep ->
+                                    scope.launch {
+                                        runCatching { runtime.setKeepOtherCopiesOnLocalDelete(folderId, keep) }
+                                            .onFailure { folderConfigurationError = it.message ?: "Could not change how deletes sync" }
+                                    }
+                                },
                             )
                             MainSection.Devices -> DevicesScreen(
                                 deviceName = deviceName,

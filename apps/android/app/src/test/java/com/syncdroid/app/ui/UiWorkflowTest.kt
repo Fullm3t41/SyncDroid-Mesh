@@ -199,6 +199,63 @@ class UiWorkflowTest {
         compose.runOnIdle { assertEquals(recent, removed) }
     }
 
+    @Test fun folderContentsListFilesRemovedFromThisDeviceAndHoldingOneDeletesItEverywhere() {
+        val root = files.newFolder("Removed")
+        root.resolve("kept.sav").writeText("level 2")
+        val folder = SaveFolder("Game saves", root.path, 0, "Today", 2, SaveStatus.Synced, meshFolderId = "saves")
+        val deletedEverywhere = mutableListOf<String>()
+        val allowed = mutableListOf<String>()
+        var removed by mutableStateOf(setOf("gone.sav", "old/slot.sav"))
+        compose.setContent {
+            SyncDroidTheme { Surface {
+                ConfiguredFolderContentsScreen(
+                    folder = folder, deviceNames = emptyMap(), loadVersions = { emptyList() },
+                    onExclude = {}, onDelete = {}, onDeleteEverywhere = { _, _ -> },
+                    onFilesChanged = {}, onBack = {},
+                    loadRemovedPaths = { removed },
+                    onDeleteRemovedEverywhere = { deletedEverywhere += it; removed = removed - it },
+                    onAllowSyncAgain = { allowed += it; removed = removed - it },
+                )
+            } }
+        }
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("gone.sav").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("kept.sav").assertExists()
+        compose.onAllNodesWithText("Removed from this device · other devices keep it").assertCountEquals(1)
+        compose.onNodeWithText("Holds files removed from this device").assertExists()
+        saveScreenshot("folder-contents-removed")
+
+        // Holding a removed file asks before deleting it across the mesh.
+        compose.onNodeWithText("gone.sav").performTouchInput { longClick() }
+        compose.onNodeWithText("Delete gone.sav from all devices?").assertIsDisplayed()
+        compose.onNodeWithText("Cancel").performClick()
+        compose.runOnIdle { assertTrue(deletedEverywhere.isEmpty()) }
+        compose.onNodeWithText("gone.sav").performTouchInput { longClick() }
+        compose.onNodeWithText("Delete from all devices").performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("gone.sav").fetchSemanticsNodes().isEmpty() }
+        compose.runOnIdle { assertEquals(listOf("gone.sav"), deletedEverywhere) }
+
+        // A folder that only holds removed files opens even though it is gone from disk.
+        compose.onNodeWithText("old").performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("slot.sav").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("slot.sav").performTouchInput { longClick() }
+        compose.onNodeWithText("Allow syncing again").performClick()
+        compose.runOnIdle { assertEquals(listOf("old/slot.sav"), allowed) }
+        // Nothing is left in that folder, so the list goes back up instead of showing an error.
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("kept.sav").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("The selected location is not a folder").assertDoesNotExist()
+    }
+
+    @Test fun removedEntriesSkipNamesStillOnDisk() {
+        val listed = listOf(com.syncdroid.app.storage.ConfiguredFolderEntry("back.sav", "a/back.sav", false, 1, 1))
+        assertEquals(
+            listOf(
+                RemovedFolderEntry("deep", "a/deep", isDirectory = true),
+                RemovedFolderEntry("gone.sav", "a/gone.sav", isDirectory = false),
+            ),
+            removedEntriesIn("a", setOf("a/gone.sav", "a/back.sav", "a/deep/x.sav", "a/deep/y.sav", "b/other.sav"), listed),
+        )
+    }
+
     private fun codeInput(): EditText = requireNotNull(findEditText(compose.activity.window.decorView))
 
     private fun saveScreenshot(name: String) {
