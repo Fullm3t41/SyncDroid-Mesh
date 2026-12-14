@@ -1,5 +1,6 @@
 package com.syncdroid.app.service
 
+import com.syncdroid.shared.discovery.ReportedMeshLinks
 import com.syncdroid.shared.sync.LiveFileTransfer
 import android.content.Context
 import android.content.Intent
@@ -16,6 +17,8 @@ data class SyncServiceSnapshot(
     val status: String = "Starting background sync",
     val activePeerIds: Set<String> = emptySet(),
     val onlinePeerIds: Set<String> = emptySet(),
+    /** What nearby devices report about their own sessions. */
+    val linkReports: List<ReportedMeshLinks> = emptyList(),
     val peerSyncProgress: Map<String, Float?> = emptyMap(),
     val fileTransfers: Map<String, LiveFileTransfer> = emptyMap(),
     val syncRevision: Int = 0,
@@ -101,6 +104,7 @@ object SyncServiceController {
         status: String? = null,
         activePeerIds: Set<String>? = null,
         onlinePeerIds: Set<String>? = null,
+        linkReports: List<ReportedMeshLinks>? = null,
         peerSyncProgress: Map<String, Float?>? = null,
         fileTransfers: Map<String, LiveFileTransfer>? = null,
         syncCompleted: Boolean = false,
@@ -114,6 +118,7 @@ object SyncServiceController {
                 status = status ?: current.status,
                 activePeerIds = activePeerIds ?: current.activePeerIds,
                 onlinePeerIds = onlinePeerIds ?: current.onlinePeerIds,
+                linkReports = linkReports ?: current.linkReports,
                 peerSyncProgress = peerSyncProgress ?: current.peerSyncProgress,
                 fileTransfers = fileTransfers ?: current.fileTransfers,
                 syncRevision = current.syncRevision + if (syncCompleted) 1 else 0,

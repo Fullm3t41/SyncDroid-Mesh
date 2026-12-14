@@ -19,6 +19,9 @@ import com.syncdroid.shared.sync.initialMeshFanoutTargets
 import com.syncdroid.shared.sync.propagationFanoutTargets
 import com.syncdroid.shared.update.MeshUpdateCache
 import com.syncdroid.shared.discovery.MeshLanDiscovery
+import com.syncdroid.shared.discovery.MeshLinkReport
+import com.syncdroid.shared.discovery.ReportedMeshLinks
+import com.syncdroid.shared.discovery.meshPeerLinks
 import com.syncdroid.shared.cloud.CloudProvider
 import com.syncdroid.shared.cloud.CloudSyncTrigger
 import com.syncdroid.shared.cloud.PairingFolderKeyCrypto
@@ -90,6 +93,8 @@ class MeshRuntime(
     private val lanDiscovery = PairingLanDiscovery(identity.deviceId)
     private val bonjour = BonjourDiscovery(identity.deviceId)
     private val lanMeshPeers = MutableStateFlow<Map<String, DiscoveredPeer>>(emptyMap())
+    /** What the other devices report about their own sessions, for drawing the whole mesh. */
+    private val lanLinkReports = MutableStateFlow<Map<String, ReportedMeshLinks>>(emptyMap())
     private val mutableState = MutableStateFlow(MeshRuntimeState())
     val state: StateFlow<MeshRuntimeState> = mutableState.asStateFlow()
     private val mutableFileTransfers = MutableStateFlow<Map<String, LiveFileTransfer>>(emptyMap())
@@ -165,6 +170,18 @@ class MeshRuntime(
                     val profile = store.profile() ?: return@collectLatest
                     connectToAvailablePeers(profile, peers.values, initiatorOrdering = true)
                 }
+        }
+        scope.launch {
+            // Every device repeats its report each second. Re-applying the links each time, and
+            // only writing when they differ, also repairs a peer list that another writer replaced
+            // with an older copy.
+            lanLinkReports.collect { reports ->
+                mutableState.update { state ->
+                    val links = peerLinks(reports, state.peers.map(MeshPeer::deviceId))
+                    val peers = state.peers.map { it.copy(links = links[it.deviceId].orEmpty()) }
+                    if (peers == state.peers) state else state.copy(peers = peers)
+                }
+            }
         }
         scope.launch {
             // A peer that could not be reached, or was busy, is tried again here.
@@ -697,8 +714,9 @@ class MeshRuntime(
         lastHeardAtMillis.keys.filterNot(discovered::containsKey).forEach { deviceId ->
             lastHeardAtMillis.remove(deviceId)?.let { store.markSeen(profile.groupId, deviceId, it) }
         }
-        return store.devices(profile.groupId)
-            .filter { it.trusted && it.deviceId != identity.deviceId }
+        val trusted = store.devices(profile.groupId).filter { it.trusted && it.deviceId != identity.deviceId }
+        val links = peerLinks(lanLinkReports.value, trusted.map { it.deviceId })
+        return trusted
             .map { device ->
                 val live = discovered[device.deviceId]
                 if (live != null) store.markSeen(profile.groupId, device.deviceId, live.lastSeenAtMillis)
@@ -709,9 +727,14 @@ class MeshRuntime(
                     live?.lastSeenAtMillis ?: device.lastSeenAtMillis,
                     syncing = device.deviceId in syncingPeers,
                     syncProgress = sessionProgress[device.deviceId],
+                    connected = device.deviceId in activeSessions,
+                    links = links[device.deviceId].orEmpty(),
                 )
             }
     }
+
+    private fun peerLinks(reports: Map<String, ReportedMeshLinks>, peerIds: Collection<String>) =
+        meshPeerLinks(identity.deviceId, peerIds, reports.values)
 
     /** Updates who is online. The status line, any error on show and everything else are left alone. */
     private fun refreshPeers(discovered: Map<String, DiscoveredPeer>) {
@@ -742,9 +765,14 @@ class MeshRuntime(
         meshServer = server
         meshPort = port
         bonjour.advertiseMesh(port)
-        runCatching { MeshLanDiscovery(identity.deviceId, profile.groupId) }.getOrNull()?.let { lan ->
+        runCatching {
+            MeshLanDiscovery(identity.deviceId, profile.groupId, linkReport = {
+                MeshLinkReport(connected = activeSessions.toSet(), syncing = syncingPeers.toSet())
+            })
+        }.getOrNull()?.let { lan ->
             meshLanDiscovery = lan
             meshLanCollector = scope.launch {
+                launch { lan.linkReports.collect { lanLinkReports.value = it } }
                 lan.peers.collectLatest { peers ->
                     lanMeshPeers.value = peers.mapValues { (_, peer) ->
                         DiscoveredPeer(peer.deviceId, peer.address, peer.port, peer.protocolMajor, peer.lastSeenAtMillis)
@@ -912,6 +940,7 @@ class MeshRuntime(
                 if (peer.deviceId == peerId) peer.copy(
                     syncing = peerId in syncingPeers,
                     syncProgress = sessionProgress[peerId],
+                    connected = peerId in activeSessions,
                 ) else peer
             },
         )

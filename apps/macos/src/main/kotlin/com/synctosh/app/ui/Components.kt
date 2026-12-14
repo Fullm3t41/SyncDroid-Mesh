@@ -257,7 +257,7 @@ fun LocalMeshView(
     modifier: Modifier = Modifier,
 ) {
     MeshDiagram(
-        currentDevice, peers.map { DiagramPeer(it.name, it.initials, it.online, it.lastOnlineAtMillis, it.syncing, it.syncProgress) },
+        currentDevice, peers.map { DiagramPeer(it.name, it.initials, it.online, it.lastOnlineAtMillis, it.syncing, it.syncProgress, it.deviceId, it.connected, it.links) },
         onRenameCurrentDevice, modifier,
     )
 }
