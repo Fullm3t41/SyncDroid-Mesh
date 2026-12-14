@@ -3,6 +3,7 @@ package com.syncdroid.app.mesh
 import android.content.Context
 import android.os.Build
 import android.provider.Settings
+import com.syncdroid.shared.discovery.DeviceIconBook
 
 fun defaultDeviceName(context: Context): String {
     val configured = runCatching {
@@ -36,4 +37,16 @@ class LocalDeviceNameStore(context: Context) {
         const val KEY_CUSTOM_NAME = "custom_name"
         const val MAX_DEVICE_NAME_LENGTH = 64
     }
+}
+
+/**
+ * This device's map icon and the icons heard from other devices. The window and the background
+ * service each open one over the same preferences, which every call reads afresh.
+ */
+fun deviceIconBook(context: Context): DeviceIconBook {
+    val preferences = context.applicationContext.getSharedPreferences("local_device_icons", Context.MODE_PRIVATE)
+    return DeviceIconBook(
+        load = { preferences.getString("icons", null) },
+        save = { preferences.edit().putString("icons", it).apply() },
+    )
 }

@@ -13,7 +13,10 @@ import com.syncdroid.shared.sync.initialMeshFanoutTargets
 import com.syncdroid.shared.sync.propagationFanoutTargets
 import com.syncdroid.shared.protocol.MeshSessionMessage
 import com.syncdroid.shared.diagnostics.SyncLog
+import com.syncdroid.shared.discovery.DeviceIconBook
 import com.syncdroid.shared.discovery.MeshLanDiscovery
+import com.syncdroid.shared.protocol.decodeEcPublicKeyBase64
+import com.syncdroid.shared.protocol.DeviceIconAnnouncement
 import com.syncdroid.shared.discovery.MeshLinkReport
 import com.syncdroid.shared.discovery.ReportedMeshLinks
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -49,6 +52,8 @@ sealed interface MeshRuntimeEvent {
     data class PresenceChanged(val peerIds: Set<String>) : MeshRuntimeEvent
     /** What nearby devices report about their own sessions, for drawing the whole mesh. */
     data class LinksReported(val reports: List<ReportedMeshLinks>) : MeshRuntimeEvent
+    /** A trusted device picked a new map icon, now kept in the device icon book. */
+    data object DeviceIconsChanged : MeshRuntimeEvent
     data class SyncStarted(val peerId: String, val peerName: String) : MeshRuntimeEvent
     data class TransferProgress(
         val peerId: String,
@@ -94,6 +99,7 @@ class MeshRuntime(
     private val onEvent: (MeshRuntimeEvent) -> Unit = {},
 ) : Closeable {
     private val appContext = context.applicationContext
+    private val deviceIcons: DeviceIconBook = deviceIconBook(appContext)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activePeers = ConcurrentHashMap.newKeySet<String>()
     private val peerJobs = ConcurrentHashMap<String, Job>()
@@ -152,7 +158,9 @@ class MeshRuntime(
             // Sessions on this device always sync, so every connected device is also syncing.
             MeshLanDiscovery(identity.deviceId, groupId, linkReport = {
                 activePeers.toSet().let { MeshLinkReport(connected = it, syncing = it) }
-            }).also { it.start(port) }
+            }, iconAnnouncement = {
+                deviceIcons.ownAnnouncement(groupId, identity.deviceId, identity::sign)
+            }, onIconHeard = { heard -> scope.launch { acceptDeviceIcon(heard) } }).also { it.start(port) }
         }.getOrNull()
         val initialContacted = mutableSetOf<String>()
         val loggedLanPeerIds = mutableSetOf<String>()
@@ -254,6 +262,13 @@ class MeshRuntime(
                 if (discovery === nsd) discovery = null
             }
         }
+    }
+
+    /** Keeps an icon another trusted device signed, and tells the app so it redraws the map. */
+    private suspend fun acceptDeviceIcon(heard: DeviceIconAnnouncement) {
+        val record = database.meshDao().trustedDevices(groupId).firstOrNull { it.deviceId == heard.deviceId }
+        val key = record?.let { runCatching { decodeEcPublicKeyBase64(it.publicKeyBase64) }.getOrNull() }
+        if (deviceIcons.accept(heard, identity.deviceId, key)) onEvent(MeshRuntimeEvent.DeviceIconsChanged)
     }
 
     fun propagateMembershipChange(sourcePeerId: String) {

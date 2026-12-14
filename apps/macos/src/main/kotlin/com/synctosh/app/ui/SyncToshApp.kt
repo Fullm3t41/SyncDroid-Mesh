@@ -2,6 +2,8 @@ package com.synctosh.app.ui
 
 import com.syncdroid.shared.ui.FolderLiveTransfers
 import com.syncdroid.shared.ui.FolderTransferHistory
+import com.syncdroid.shared.ui.MeshDeviceIconPicker
+import com.syncdroid.shared.ui.meshInitials
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -87,6 +89,7 @@ fun SyncToshApp(
     var updateBundleNotice by remember { mutableStateOf<String?>(null) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var renameDraft by remember { mutableStateOf(deviceName) }
+    var iconDraft by remember { mutableStateOf<String?>(null) }
     var showCreateMesh by remember { mutableStateOf(false) }
     var showJoinMesh by remember { mutableStateOf(false) }
     var showPairingOffer by remember { mutableStateOf(false) }
@@ -119,6 +122,7 @@ fun SyncToshApp(
 
     fun requestRename() {
         renameDraft = deviceName
+        iconDraft = meshState.deviceIcon
         showRenameDialog = true
     }
 
@@ -223,6 +227,7 @@ fun SyncToshApp(
                             MainSection.Sync -> SyncScreen(
                                 deviceName = deviceName,
                                 peers = meshState.peers,
+                                deviceIcon = meshState.deviceIcon,
                                 folders = meshState.folders,
                                 meshName = meshState.profile?.groupName,
                                 runtimeStatus = meshState.status,
@@ -275,6 +280,7 @@ fun SyncToshApp(
                             MainSection.Devices -> DevicesScreen(
                                 deviceName = deviceName,
                                 peers = meshState.peers,
+                                deviceIcon = meshState.deviceIcon,
                                 onStartMesh = {
                                     if (meshState.profile == null) showCreateMesh = true
                                     else if (meshState.pairingOffer != null) showPairingOffer = true
@@ -389,7 +395,7 @@ fun SyncToshApp(
         if (showRenameDialog) {
             AlertDialog(
                 onDismissRequest = { showRenameDialog = false },
-                title = { Text("Update device name") },
+                title = { Text("Update this device") },
                 text = {
                     Column(Modifier.verticalScroll(rememberScrollState())) {
                         Text("This nickname identifies the Mac throughout your trusted mesh.")
@@ -400,16 +406,23 @@ fun SyncToshApp(
                             label = { Text("Device name") },
                             singleLine = true,
                         )
+                        Spacer(Modifier.height(16.dp))
+                        MeshDeviceIconPicker(iconDraft, meshInitials(renameDraft), onSelect = { iconDraft = it })
                     }
                 },
                 confirmButton = {
+                    val nameChanged = renameDraft.isNotBlank() && renameDraft.trim() != deviceName
+                    val iconChanged = iconDraft != meshState.deviceIcon
                     TextButton(
                         onClick = {
-                            deviceName = renameDraft.trim()
-                            preferences.deviceName = deviceName
+                            if (nameChanged) {
+                                deviceName = renameDraft.trim()
+                                preferences.deviceName = deviceName
+                            }
+                            if (iconChanged) runtime.setDeviceIcon(iconDraft)
                             showRenameDialog = false
                         },
-                        enabled = renameDraft.isNotBlank() && renameDraft.trim() != deviceName,
+                        enabled = renameDraft.isNotBlank() && (nameChanged || iconChanged),
                     ) { Text("Update") }
                 },
                 dismissButton = {
