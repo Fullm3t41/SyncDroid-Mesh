@@ -11,8 +11,13 @@ import java.nio.file.Path
 import java.nio.file.attribute.AclFileAttributeView
 import java.util.Base64
 import java.util.concurrent.TimeUnit
+import java.awt.Image
+import javax.imageio.ImageIO
+import javax.swing.BorderFactory
 import javax.swing.JFrame
+import javax.swing.JLabel
 import javax.swing.JOptionPane
+import javax.swing.JTextArea
 
 /**
  * A copy of SyncDows run as administrator leaves its data owned by the Administrators group, and
@@ -38,8 +43,9 @@ internal object IdentityAccessRepair {
     }
 
     /**
-     * PowerShell, run as administrator, that gives [identity] alone to the account with [sid]:
-     * it becomes the owner and the only one with access, as SyncDows itself would set it.
+     * PowerShell, run as administrator, that gives [identity] to the account with [sid]: it
+     * becomes the owner with full access. Entries already on the file stay until SyncDows next
+     * loads it and narrows it to that account alone.
      * The path travels encoded so no character in it can end the string, and a link is refused
      * so the administrator's rights never reach anything outside SyncDows' data.
      */
@@ -113,13 +119,37 @@ internal object IdentityAccessRepair {
             manualCommands(identity, who) + "\n\nThen start SyncDows again."
 
     private fun runRepair(identity: Path, sid: String) {
-        runCatching {
-            val process = ProcessBuilder(elevatedCommand(repairScript(identity, sid)))
-                .redirectErrorStream(true)
-                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                .start()
-            process.waitFor(5, TimeUnit.MINUTES)
+        // A small window stays up while Windows asks for permission, so SyncDows keeps the
+        // foreground for the prompt and does not look stuck while it waits.
+        val waiting = if (GraphicsEnvironment.isHeadless()) null else JFrame("SyncDows").apply {
+            iconImage = appIcon
+            isAlwaysOnTop = true
+            defaultCloseOperation = JFrame.DO_NOTHING_ON_CLOSE
+            contentPane.add(JLabel("Waiting for Windows permission to repair SyncDows…").apply {
+                border = BorderFactory.createEmptyBorder(16, 20, 16, 20)
+            })
+            pack()
+            setLocationRelativeTo(null)
+            isVisible = true
+            toFront()
         }
+        try {
+            runCatching {
+                val process = ProcessBuilder(elevatedCommand(repairScript(identity, sid)))
+                    .redirectErrorStream(true)
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .start()
+                process.waitFor(5, TimeUnit.MINUTES)
+            }
+        } finally {
+            waiting?.dispose()
+        }
+    }
+
+    private val appIcon: Image? by lazy {
+        runCatching {
+            IdentityAccessRepair::class.java.classLoader.getResourceAsStream("syncdows-icon-source.png")?.use(ImageIO::read)
+        }.getOrNull()
     }
 
     private fun askToRepair(user: String): Boolean = withOwnerWindow { owner ->
@@ -141,7 +171,14 @@ internal object IdentityAccessRepair {
     } ?: false
 
     private fun showError(message: String) {
-        withOwnerWindow { owner -> JOptionPane.showMessageDialog(owner, message, "SyncDows can't start", JOptionPane.ERROR_MESSAGE) }
+        // A read-only text area, so the commands can be selected and copied.
+        val text = JTextArea(message).apply {
+            isEditable = false
+            lineWrap = false
+            background = null
+            border = null
+        }
+        withOwnerWindow { owner -> JOptionPane.showMessageDialog(owner, text, "SyncDows can't start", JOptionPane.ERROR_MESSAGE) }
     }
 
     /**
@@ -151,6 +188,7 @@ internal object IdentityAccessRepair {
     private fun <T> withOwnerWindow(show: (JFrame) -> T): T? {
         if (GraphicsEnvironment.isHeadless()) return null
         val owner = JFrame("SyncDows").apply {
+            iconImage = appIcon
             isUndecorated = true
             isAlwaysOnTop = true
             setLocationRelativeTo(null)

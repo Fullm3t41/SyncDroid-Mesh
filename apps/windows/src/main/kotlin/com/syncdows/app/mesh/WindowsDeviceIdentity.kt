@@ -163,10 +163,14 @@ class WindowsDeviceIdentity(
          * The account SyncDows runs as, whether or not it was started as administrator, or null
          * if Windows can't name it; callers then keep the file's owner as before.
          */
-        internal fun currentWindowsUser(lookup: UserPrincipalLookupService): UserPrincipal? {
-            val account = WindowsAccount.current() ?: return null
-            return runCatching { lookup.lookupPrincipalByName(account.qualifiedName) }.getOrNull()
-        }
+        internal fun currentWindowsUser(lookup: UserPrincipalLookupService): UserPrincipal? =
+            // Looked up once: on a domain laptop away from the network a lookup can take seconds.
+            cachedUser.getOrPut(lookup) {
+                val account = WindowsAccount.current() ?: return null
+                runCatching { lookup.lookupPrincipalByName(account.qualifiedName) }.getOrNull() ?: return null
+            }
+
+        private val cachedUser = java.util.concurrent.ConcurrentHashMap<UserPrincipalLookupService, UserPrincipal>()
 
         internal fun enforceOwnerOnlyPermissions(path: Path) {
             val windows = System.getProperty("os.name").startsWith("Windows", ignoreCase = true)
