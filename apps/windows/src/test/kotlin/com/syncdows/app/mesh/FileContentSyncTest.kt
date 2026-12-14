@@ -289,6 +289,7 @@ class FileContentSyncTest {
 
                 Files.write(firstFolder.resolve("gone.sav"), byteArrayOf(1, 2, 3))
                 Files.write(firstFolder.resolve("edited.sav"), byteArrayOf(4, 5, 6))
+                Files.write(firstFolder.resolve("remote.sav"), byteArrayOf(10, 11))
                 Files.createDirectories(firstFolder.resolve("old"))
                 Files.write(firstFolder.resolve("old/renamed.sav"), byteArrayOf(7, 8, 9))
                 syncOnce(firstStore, firstIdentity, profile, secondStore, secondIdentity, secondProfile)
@@ -297,6 +298,7 @@ class FileContentSyncTest {
                 // Outside the app: two deletes and one move.
                 Files.delete(secondFolder.resolve("gone.sav"))
                 Files.delete(secondFolder.resolve("edited.sav"))
+                Files.delete(secondFolder.resolve("remote.sav"))
                 Files.createDirectories(secondFolder.resolve("new"))
                 Files.move(secondFolder.resolve("old/renamed.sav"), secondFolder.resolve("new/renamed.sav"))
                 syncOnce(firstStore, firstIdentity, profile, secondStore, secondIdentity, secondProfile)
@@ -318,6 +320,21 @@ class FileContentSyncTest {
                 Files.write(firstFolder.resolve("edited.sav"), byteArrayOf(4, 5, 6, 7))
                 syncOnce(firstStore, firstIdentity, profile, secondStore, secondIdentity, secondProfile)
                 assertFalse(Files.exists(secondFolder.resolve("edited.sav")))
+
+                // Putting the file back (say, from the bin) lets the path sync again, and the newer copy arrives.
+                Files.write(secondFolder.resolve("edited.sav"), byteArrayOf(4, 5, 6))
+                syncOnce(firstStore, firstIdentity, profile, secondStore, secondIdentity, secondProfile)
+                syncOnce(firstStore, firstIdentity, profile, secondStore, secondIdentity, secondProfile)
+                assertFalse(secondStore.localActiveSyncException(folder.folderId, "edited.sav", secondIdentity.deviceId))
+                assertContentEquals(byteArrayOf(4, 5, 6, 7), Files.readAllBytes(secondFolder.resolve("edited.sav")))
+                assertContentEquals(byteArrayOf(4, 5, 6, 7), Files.readAllBytes(firstFolder.resolve("edited.sav")))
+
+                // Deleted from all devices by the other device: the exclusion here is lifted too.
+                FileSyncEngine(firstStore, firstIdentity, profile).deleteFromAllDevices(folder.folderId, listOf("remote.sav"))
+                syncOnce(firstStore, firstIdentity, profile, secondStore, secondIdentity, secondProfile)
+                syncOnce(firstStore, firstIdentity, profile, secondStore, secondIdentity, secondProfile)
+                assertTrue(secondStore.fileVersion(folder.folderId, "remote.sav")!!.deleted)
+                assertFalse(secondStore.localActiveSyncException(folder.folderId, "remote.sav", secondIdentity.deviceId))
 
                 // The folder's file list shows removed files so they can be deleted from every device.
                 val secondEngine = FileSyncEngine(secondStore, secondIdentity, secondProfile)

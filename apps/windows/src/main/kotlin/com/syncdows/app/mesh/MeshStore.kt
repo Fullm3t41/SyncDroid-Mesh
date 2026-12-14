@@ -587,6 +587,14 @@ class MeshStore(databasePath: Path = defaultDatabasePath()) : AutoCloseable {
         it.executeQuery().use { rows -> if (rows.next()) rows.getLong(1) else null }
     }
 
+    /** Makes this device fetch every peer's full index for [folderId] again, so updates it skipped are planned anew. */
+    @Synchronized
+    fun forgetPeerIndexes(folderId: String, localDeviceId: String) = transaction {
+        connection.prepareStatement("DELETE FROM folder_index_states WHERE folder_id = ? AND device_id <> ?").use {
+            it.setString(1, folderId); it.setString(2, localDeviceId); it.executeUpdate()
+        }
+    }
+
     @Synchronized
     fun resetExcludedFile(folderId: String, relativePath: String, localDeviceId: String) = transaction {
         connection.prepareStatement("DELETE FROM file_versions WHERE folder_id = ? AND relative_path = ?").use {

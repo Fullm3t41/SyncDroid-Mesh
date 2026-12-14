@@ -92,16 +92,29 @@ fun ConfiguredFolderContentsScreen(
     LaunchedEffect(currentDirectory, refreshKey, source) {
         if (source == null) return@LaunchedEffect
         entries = null
+        var leftEmptyFolder = false
         runCatching {
             val removed = loadRemovedPaths()
             val listed = withContext(Dispatchers.IO) {
                 runCatching { source.list(currentDirectory) }.getOrElse { failure ->
                     // A folder that now holds only files removed from this device no longer exists on disk.
-                    if (removed.any { it.startsWith("$currentDirectory/") }) emptyList() else throw failure
+                    when {
+                        removed.any { it.startsWith("$currentDirectory/") } -> emptyList()
+                        // Gone from disk with nothing removed left in it (its last removed file was just dealt with): go up.
+                        currentDirectory.isNotBlank() -> {
+                            leftEmptyFolder = true
+                            emptyList()
+                        }
+                        else -> throw failure
+                    }
                 }
             }
             Triple(listed, loadVersions(), removed)
         }.onSuccess { (listed, indexed, removed) ->
+            if (leftEmptyFolder) {
+                currentDirectory = parentFolderPath(currentDirectory)
+                return@LaunchedEffect
+            }
             entries = listed
             versions = indexed.associateBy(FileVersionEntity::relativePath)
             removedPaths = removed

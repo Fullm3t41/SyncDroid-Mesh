@@ -346,6 +346,18 @@ class FileSyncEngine(
             }
         }
         val scannedPaths = scanned.mapTo(mutableSetOf(), ScannedFile::relativePath)
+        // Peers drop records this device excludes only when they fetch a full index, so any change to what is
+        // excluded here gets a new index epoch below, as "Delete from this device" does.
+        var exclusionsChanged = false
+        scannedPaths.forEach { path ->
+            // A file is back at a path removed from this device (restored from the bin, or saved again): sync it again.
+            if (store.localActiveSyncException(folder.folderId, path, identity.deviceId)) {
+                store.recordSyncException(folder.folderId, path, active = false, signer = identity)
+                // Updates skipped while it was excluded must be fetched again.
+                store.forgetPeerIndexes(folder.folderId, identity.deviceId)
+                exclusionsChanged = true
+            }
+        }
         val excludedHere = previous.keys.filterTo(mutableSetOf()) { path ->
             path !in scannedPaths && store.localActiveSyncException(folder.folderId, path, identity.deviceId)
         }
@@ -367,7 +379,15 @@ class FileSyncEngine(
                 // path stops downloading here until the user allows syncing again or deletes it from all devices.
                 // A rename or move (same content at a new path) is still shared, so other devices do not keep both names.
                 store.recordSyncException(folder.folderId, path, active = true, signer = identity)
+                exclusionsChanged = true
                 if (recordHistory) history.recordDetectedDeletion(old)
+                updated[path] = old
+                return@forEach
+            }
+            if (old.deleted && path in excludedHere) {
+                // Deleted on every device since it was removed here, so a file later made at this path may sync again.
+                store.recordSyncException(folder.folderId, path, active = false, signer = identity)
+                exclusionsChanged = true
                 updated[path] = old
                 return@forEach
             }
@@ -401,6 +421,10 @@ class FileSyncEngine(
                 if (action == FileHistoryAction.DELETED) history.recordDetectedDeletion(version, now)
                 else history.recordChange(action, version, identity.deviceId, now)
             }
+        }
+        if (exclusionsChanged) {
+            val current = requireNotNull(store.folderIndexState(folder.folderId, identity.deviceId))
+            store.saveLocalIndex(emptyList(), current.copy(indexEpoch = randomEpoch()))
         }
     }
 

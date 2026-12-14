@@ -148,7 +148,10 @@ internal class DesktopCloudFolderTransfer(
                             if (plan.remote.purgeRecovery) {
                                 AtomicFileApplier(root, plan.expectedContent()).delete(plan.relativePath)
                                 FileHistoryRepository(store, identity.deviceId).purgeRecoveries(folderId, plan.relativePath)
-                            } else if (localBefore != null && !localBefore.deleted) {
+                            } else if (localBefore != null && !localBefore.deleted &&
+                                java.nio.file.Files.exists(root.resolve(plan.relativePath))
+                            ) {
+                                // A file already removed from this device only has nothing to keep a recovery copy of.
                                 FileHistoryRepository(store, identity.deviceId).deleteWithRecovery(
                                     root, localBefore, plan.remote.originDeviceId.ifBlank { publisherId },
                                 )

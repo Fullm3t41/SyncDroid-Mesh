@@ -213,7 +213,7 @@ class UiWorkflowTest {
                     onFilesChanged = {}, onBack = {},
                     loadRemovedPaths = { removed },
                     onDeleteRemovedEverywhere = { deletedEverywhere += it; removed = removed - it },
-                    onAllowSyncAgain = { allowed += it },
+                    onAllowSyncAgain = { allowed += it; removed = removed - it },
                 )
             } }
         }
@@ -239,6 +239,9 @@ class UiWorkflowTest {
         compose.onNodeWithText("slot.sav").performTouchInput { longClick() }
         compose.onNodeWithText("Allow syncing again").performClick()
         compose.runOnIdle { assertEquals(listOf("old/slot.sav"), allowed) }
+        // Nothing is left in that folder, so the list goes back up instead of showing an error.
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("kept.sav").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("The selected location is not a folder").assertDoesNotExist()
     }
 
     @Test fun removedEntriesSkipNamesStillOnDisk() {

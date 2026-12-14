@@ -167,7 +167,8 @@ class UiWorkflowTest {
 
         // Right-click offers the same, plus allowing it to sync here again.
         onNodeWithText("old.sav").performMouseInput { rightClick() }
-        onNodeWithText("Allow syncing again").assertExists()
+        // The menu item, beside the button already in the row.
+        onAllNodesWithText("Allow syncing again").assertCountEquals(2)
         onNodeWithText("Delete from all devices…").performClick()
         onNodeWithText("Delete from all devices").performClick()
         runOnIdle { assertEquals(listOf("saves/old.sav" to true), deleted) }
