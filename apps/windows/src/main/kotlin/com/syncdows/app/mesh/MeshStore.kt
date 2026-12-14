@@ -52,6 +52,8 @@ data class MeshFolder(
     val bindingState: LocalFolderBindingState,
     val localPath: String?,
     val lastFileSyncMillis: Long? = null,
+    /** A file deleted outside the app is removed from this device only; other devices keep it. */
+    val keepOtherCopiesOnLocalDelete: Boolean = true,
 )
 
 data class FileVersion(
@@ -472,7 +474,8 @@ class MeshStore(databasePath: Path = defaultDatabasePath()) : AutoCloseable {
                       COALESCE((SELECT MAX(r.synced_at) FROM file_sync_receipts r WHERE r.folder_id = f.folder_id), 0),
                       COALESCE((SELECT MAX(h.created_at_millis) FROM file_history h WHERE h.folder_id = f.folder_id
                           AND (h.action = 'SYNCED' OR (h.action = 'DELETED' AND h.source_device_id <> b.device_id))), 0)
-                  ), 0)
+                  ), 0),
+                  COALESCE(b.keep_other_copies_on_local_delete, 1)
            FROM mesh_folders AS f
            LEFT JOIN local_folder_bindings AS b
              ON b.folder_id = f.folder_id AND b.device_id = ?
@@ -499,6 +502,21 @@ class MeshStore(databasePath: Path = defaultDatabasePath()) : AutoCloseable {
     fun declineFolder(folderId: String, localDeviceId: String) = transaction {
         require(meshFolderExists(folderId)) { "Unknown mesh folder" }
         upsertBinding(folderId, localDeviceId, null, LocalFolderBindingState.DECLINED)
+    }
+
+    /**
+     * Chooses what a delete made outside the app means for [folderId] on this device: removed here
+     * only ([keep] true, the default) or deleted on every device.
+     */
+    @Synchronized
+    fun setKeepOtherCopiesOnLocalDelete(folderId: String, localDeviceId: String, keep: Boolean) = transaction {
+        require(meshFolderExists(folderId)) { "Unknown mesh folder" }
+        connection.prepareStatement(
+            "UPDATE local_folder_bindings SET keep_other_copies_on_local_delete = ? WHERE folder_id = ? AND device_id = ?",
+        ).use {
+            it.setInt(1, if (keep) 1 else 0); it.setString(2, folderId); it.setString(3, localDeviceId)
+            require(it.executeUpdate() == 1) { "Configure this folder before changing how deletes sync" }
+        }
     }
 
     @Synchronized
@@ -567,6 +585,14 @@ class MeshStore(databasePath: Path = defaultDatabasePath()) : AutoCloseable {
         it.setString(1, file.folderId); it.setString(2, file.relativePath); it.setString(3, file.contentSha256)
         it.setString(4, file.version.toJson())
         it.executeQuery().use { rows -> if (rows.next()) rows.getLong(1) else null }
+    }
+
+    /** Makes this device fetch every peer's full index for [folderId] again, so updates it skipped are planned anew. */
+    @Synchronized
+    fun forgetPeerIndexes(folderId: String, localDeviceId: String) = transaction {
+        connection.prepareStatement("DELETE FROM folder_index_states WHERE folder_id = ? AND device_id <> ?").use {
+            it.setString(1, folderId); it.setString(2, localDeviceId); it.executeUpdate()
+        }
     }
 
     @Synchronized
@@ -1808,6 +1834,13 @@ class MeshStore(databasePath: Path = defaultDatabasePath()) : AutoCloseable {
                 }
                 if ("purge_recovery" !in columns) statement.executeUpdate("ALTER TABLE $table ADD COLUMN purge_recovery INTEGER NOT NULL DEFAULT 0")
             }
+            val bindingColumns = statement.executeQuery("PRAGMA table_info(local_folder_bindings)").use { rows ->
+                buildSet { while (rows.next()) add(rows.getString("name")) }
+            }
+            // Default 1: existing folders also start keeping other devices' copies when a file is deleted outside the app.
+            if ("keep_other_copies_on_local_delete" !in bindingColumns) statement.executeUpdate(
+                "ALTER TABLE local_folder_bindings ADD COLUMN keep_other_copies_on_local_delete INTEGER NOT NULL DEFAULT 1",
+            )
             statement.executeUpdate("""CREATE TABLE IF NOT EXISTS file_sync_receipts(
                 folder_id TEXT NOT NULL, relative_path TEXT NOT NULL, content_sha256 TEXT NOT NULL,
                 version_json TEXT NOT NULL, synced_at INTEGER NOT NULL, PRIMARY KEY(folder_id, relative_path))""")
@@ -1846,7 +1879,7 @@ class MeshStore(databasePath: Path = defaultDatabasePath()) : AutoCloseable {
     private fun ResultSet.folder() = MeshFolder(
         getString(1), getString(2), getString(3), decodeList(getString(4)), decodeList(getString(5)), getString(6),
         getString(7)?.let(LocalFolderBindingState::valueOf) ?: LocalFolderBindingState.PENDING_CONFIGURATION,
-        getString(8), getLong(9).takeUnless { wasNull() },
+        getString(8), getLong(9).takeUnless { wasNull() }, getInt(10) != 0,
     )
     private fun ResultSet.storedFolder() = StoredFolder(
         getString(1), getString(2), getString(3), decodeList(getString(4)), decodeList(getString(5)), getString(6),

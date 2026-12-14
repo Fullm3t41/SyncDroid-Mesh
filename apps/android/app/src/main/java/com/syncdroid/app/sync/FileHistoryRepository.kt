@@ -37,17 +37,21 @@ class FileHistoryRepository(
         versions: List<FileVersionEntity>,
         sourceDeviceId: String = localDeviceId,
         nowMillis: Long = System.currentTimeMillis(),
+        /** Applying another device's delete: a file already removed from this device has nothing to archive. */
+        skipMissing: Boolean = false,
     ) {
         require(binding.state == "CONFIGURED" && !binding.localLocation.isNullOrBlank()) {
             "This folder is not configured on this device"
         }
         val liveVersions = versions.distinctBy(FileVersionEntity::relativePath).filterNot(FileVersionEntity::deleted)
         require(liveVersions.isNotEmpty()) { "No current files were selected" }
+        val toArchive = if (skipMissing) liveVersions.filter { isPresent(binding, it.relativePath) } else liveVersions
+        if (toArchive.isEmpty()) return
         cleanupExpired(nowMillis)
 
         val newlyArchived = mutableListOf<ArchivedDeletion>()
         val prepared = try {
-            liveVersions.map { version ->
+            toArchive.map { version ->
                 val existing = activityDao.activeDeletion(
                     version.folderId,
                     version.relativePath,
@@ -104,14 +108,18 @@ class FileHistoryRepository(
             }
         }
 
+    private fun isPresent(binding: LocalFolderBindingEntity, path: String): Boolean {
+        val location = requireNotNull(binding.localLocation)
+        return if (location.startsWith("content://", true)) {
+            DocumentTreeFileApplier(appContext, Uri.parse(location)).open(path)?.use { true } ?: false
+        } else safeTarget(File(location), path).exists()
+    }
+
     suspend fun allowFileSyncAgain(folderId: String, path: String, exceptions: FolderExceptionRepository) =
         withContext(Dispatchers.IO) {
             CloudTransferGate.userAction {
                 val binding = requireNotNull(syncDao.getBinding(folderId, localDeviceId))
-                val location = requireNotNull(binding.localLocation)
-                val present = if (location.startsWith("content://", true)) {
-                    DocumentTreeFileApplier(appContext, Uri.parse(location)).open(path)?.use { true } ?: false
-                } else safeTarget(File(location), path).exists()
+                val present = isPresent(binding, path)
                 database.withTransaction {
                     if (!present) syncDao.forgetExcludedVersion(folderId, path)
                     syncDao.requestPeerIndexesAgain(folderId, localDeviceId)
@@ -120,7 +128,16 @@ class FileHistoryRepository(
             }
         }
 
-    suspend fun deleteFromAllDevices(binding: LocalFolderBindingEntity, paths: List<String>, permanent: Boolean = false) {
+    /**
+     * @param notOnThisDevice paths already removed from this device only; there is no local copy to archive,
+     * so they are only marked deleted for the other devices.
+     */
+    suspend fun deleteFromAllDevices(
+        binding: LocalFolderBindingEntity,
+        paths: List<String>,
+        permanent: Boolean = false,
+        notOnThisDevice: Set<String> = emptySet(),
+    ) {
         require(paths.isNotEmpty()) { "Select a file" }
         for (path in paths.distinct()) {
             database.withTransaction {
@@ -128,7 +145,9 @@ class FileHistoryRepository(
                 if (version.deleted) return@withTransaction
                 val state = requireNotNull(syncDao.folderIndexState(binding.folderId, localDeviceId))
                 val now = System.currentTimeMillis()
-                if (permanent) {
+                if (path in notOnThisDevice) {
+                    if (permanent) purgeRecoveries(binding.folderId, path)
+                } else if (permanent) {
                     fileApplier(binding, com.syncdroid.shared.sync.ExpectedFileContent(version.contentSha256)).delete(path)
                     purgeRecoveries(binding.folderId, path)
                 } else deleteWithRecovery(binding, listOf(version), localDeviceId, now)

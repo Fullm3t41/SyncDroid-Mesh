@@ -14,6 +14,8 @@ import com.syncdroid.app.mesh.DeviceSigner
 import com.syncdroid.app.storage.SyncFilterRules
 import com.syncdroid.shared.diagnostics.SyncLog
 import com.syncdroid.shared.sync.ScanHashCache
+import com.syncdroid.shared.sync.ScannedContent
+import com.syncdroid.shared.sync.detectOutsideMoves
 import com.syncdroid.shared.sync.shouldFinalizeOverwriteOnlyException
 import java.io.File
 import java.nio.charset.StandardCharsets
@@ -146,7 +148,7 @@ class SnapshotRepository(
     ): SnapshotManifest? {
         val folder = requireNotNull(syncDao.getFolder(folderId)) { "Unknown mesh folder" }
         val policy = runCatching { FolderDeletionPolicy.valueOf(folder.deletionPolicy) }
-            .getOrDefault(FolderDeletionPolicy.PROPAGATE)
+            .getOrDefault(FolderDeletionPolicy.OVERWRITE_ONLY)
         val localActiveExceptions = exceptionRepository.locallyActivePaths(folderId, originDeviceId)
         val awaitingRemoteResolution = syncDao.pathsAwaitingRemoteResolution(folderId).toSet()
         val previousSnapshot = syncDao.latestSnapshot(folderId)
@@ -217,13 +219,25 @@ class SnapshotRepository(
         }
 
         val scannedPaths = scannedFiles.mapTo(mutableSetOf(), FileManifestEntry::relativePath)
+        // A rename or move outside the app looks like a delete plus a new file. In an overwrite-only folder the old
+        // path would then stay on every other device beside the new one, so it is deleted everywhere instead.
+        val movedAway = if (policy != FolderDeletionPolicy.OVERWRITE_ONLY) emptySet() else detectOutsideMoves(
+            missing = previousFiles.values.filter {
+                it.relativePath !in scannedPaths && !it.deleted && !isSyncIgnoredPath(it.relativePath) &&
+                    it.relativePath !in awaitingRemoteResolution && it.relativePath !in localActiveExceptions &&
+                    it.relativePath !in locallyPresentPaths
+            }.map { ScannedContent(it.relativePath, it.contentSha256, it.sizeBytes) },
+            appeared = scannedFiles.filter {
+                it.relativePath !in awaitingRemoteResolution && previousFiles[it.relativePath]?.deleted ?: true
+            }.map { ScannedContent(it.relativePath, it.sha256, it.sizeBytes) },
+        ).keys
         for ((path, previous) in previousFiles) {
             if (path in scannedPaths) continue
             when {
                 isSyncIgnoredPath(path) -> updated[path] = previous
                 path in awaitingRemoteResolution -> updated[path] = previous
                 previous.deleted -> updated[path] = previous
-                path in localActiveExceptions || policy == FolderDeletionPolicy.OVERWRITE_ONLY -> {
+                path in localActiveExceptions || (policy == FolderDeletionPolicy.OVERWRITE_ONLY && path !in movedAway) -> {
                     if (path !in locallyPresentPaths) {
                         exceptionRepository.recordLocalAbsenceIfNeeded(folderId, path, nowMillis)
                     }

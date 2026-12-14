@@ -1,6 +1,10 @@
 package com.syncdows.app.ui
 
 import com.syncdows.app.mesh.ManagedFile
+import androidx.compose.foundation.ContextMenuArea
+import androidx.compose.foundation.ContextMenuItem
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -70,6 +74,7 @@ internal fun ManageFilesDialog(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun ManageFilesContent(
     folderName: String, files: List<ManagedFile>, busy: Boolean, error: String?,
@@ -98,13 +103,25 @@ internal fun ManageFilesContent(
                 LazyColumn(Modifier.weight(1f)) {
                     if (!busy && files.isEmpty()) item { Text("No synced files in this folder.", Modifier.padding(8.dp)) }
                     items(files, key = { it.relativePath }) { file ->
-                        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+                        // Right-click, or a long press on a touch screen, offers the same delete choices as the bin.
+                        // For a file removed from this device that means deleting it across the mesh.
+                        ContextMenuArea(items = { if (busy) emptyList() else buildList {
+                            add(ContextMenuItem(if (file.onThisDevice) "Delete…" else "Delete from all devices…") { onDelete(file) })
+                            if (!file.onThisDevice) add(ContextMenuItem("Allow syncing again") { onRestore(file.relativePath) })
+                        } }) {
+                        Row(Modifier.fillMaxWidth()
+                            .combinedClickable(enabled = !busy, onLongClickLabel = "Delete options for ${file.relativePath}",
+                                onLongClick = { onDelete(file) }, onClick = {})
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             Column(Modifier.weight(0.44f)) {
                                 Text(file.relativePath.substringAfterLast('/'))
                                 if ('/' in file.relativePath) Text(file.relativePath.substringBeforeLast('/'), style = MaterialTheme.typography.bodySmall)
                                 if (!file.onThisDevice) {
-                                    Text("Not on this device", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(
+                                        if (file.removedFromThisDevice) "Removed from this device · other devices keep it" else "Not on this device",
+                                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
                                     TextButton(enabled = !busy, onClick = { onRestore(file.relativePath) }) { Text("Allow syncing again") }
                                 }
                             }
@@ -116,6 +133,7 @@ internal fun ManageFilesContent(
                             IconButton(onClick = { onDelete(file) }, enabled = !busy, modifier = Modifier.size(48.dp)) {
                                 Icon(Icons.Rounded.Delete, contentDescription = "Delete ${file.relativePath}", tint = MaterialTheme.colorScheme.error)
                             }
+                        }
                         }
                         HorizontalDivider()
                     }

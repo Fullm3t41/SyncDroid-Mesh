@@ -31,7 +31,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         SyncExceptionEventEntity::class,
         FolderKeyEntity::class,
     ],
-    version = 10,
+    version = 11,
     exportSchema = true,
 )
 abstract class SyncDroidDatabase : RoomDatabase() {
@@ -58,9 +58,20 @@ abstract class SyncDroidDatabase : RoomDatabase() {
                 MIGRATION_7_8,
                 MIGRATION_8_9,
                 MIGRATION_9_10,
+                MIGRATION_10_11,
             )
                 .build()
                 .also { instance = it }
+        }
+
+        /**
+         * Files deleted outside the app are now removed from this device only by default, so every
+         * existing folder starts with Overwrite only switched on. Users can switch it off per folder.
+         */
+        val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("UPDATE sync_folders SET deletionPolicy = 'OVERWRITE_ONLY'")
+            }
         }
 
         val MIGRATION_9_10 = object : Migration(9, 10) {

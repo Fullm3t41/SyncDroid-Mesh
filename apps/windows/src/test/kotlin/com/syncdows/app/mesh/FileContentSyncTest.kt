@@ -113,6 +113,8 @@ class FileContentSyncTest {
                 syncOnce(firstStore, firstIdentity, profile, secondStore, secondIdentity, secondProfile)
                 assertContentEquals(largeContent, Files.readAllBytes(secondFolder.resolve(excluded.path)))
 
+                // This part covers a folder switched back to sharing deletes made outside the app.
+                firstStore.setKeepOtherCopiesOnLocalDelete(folder.folderId, firstIdentity.deviceId, false)
                 Files.delete(firstFile)
                 syncOnce(firstStore, firstIdentity, profile, secondStore, secondIdentity, secondProfile)
                 assertFalse(Files.exists(secondFolder.resolve("nested/slot.sav")))
@@ -242,6 +244,120 @@ class FileContentSyncTest {
                 assertContentEquals(firstEdit, Files.readAllBytes(firstFolder.resolve("slot.sav")))
                 assertContentEquals(secondEdit, Files.readAllBytes(firstFolder.resolve("slot_1.sav")))
                 assertTrue(firstStore.unresolvedConflicts().isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun deletingOutsideTheAppRemovesFromThisDeviceOnlyButRenamesStillSync() = runBlocking {
+        val directory = Files.createTempDirectory("outside-delete-session")
+        val firstIdentity = memoryIdentity("outside-first")
+        val secondIdentity = memoryIdentity("outside-second")
+        val firstFolder = Files.createDirectory(directory.resolve("first-folder"))
+        val secondFolder = Files.createDirectory(directory.resolve("second-folder"))
+
+        MeshStore(directory.resolve("first.db")).use { firstStore ->
+            MeshStore(directory.resolve("second.db")).use { secondStore ->
+                val profile = firstStore.createMesh("Outside delete mesh", "First device", firstIdentity)
+                val parents = firstStore.membershipEvents(profile.groupId)
+                firstStore.applyMembership(
+                    profile.groupName,
+                    MembershipEvent.createAddDevice(
+                        profile.groupId,
+                        "Second device",
+                        secondIdentity.publicKey,
+                        firstIdentity,
+                        parents.map { it.eventId },
+                        parents.fold(VersionVector()) { vector, event -> vector.merge(event.version) }
+                            .increment(firstIdentity.deviceId),
+                    ),
+                )
+                val folder = signedFolder(profile.groupId, firstIdentity)
+                firstStore.importBundle(
+                    MeshStateBundle(profile.groupName, firstStore.membershipEvents(profile.groupId), listOf(folder)),
+                )
+                val secondProfile = secondStore.importBundle(
+                    MeshWireCodec.decode(MeshWireCodec.encode(firstStore.exportBundle())),
+                    requiredLocalDeviceId = secondIdentity.deviceId,
+                )
+                firstStore.configureFolder(folder.folderId, firstIdentity.deviceId, firstFolder)
+                secondStore.configureFolder(folder.folderId, secondIdentity.deviceId, secondFolder)
+                firstStore.recordTlsKey(profile.groupId, secondIdentity.deviceId, secondIdentity.publicKey.encoded)
+                secondStore.recordTlsKey(profile.groupId, firstIdentity.deviceId, firstIdentity.publicKey.encoded)
+                // On by default, including for folders configured before this setting existed.
+                assertTrue(secondStore.folders(profile.groupId, secondIdentity.deviceId).single().keepOtherCopiesOnLocalDelete)
+
+                Files.write(firstFolder.resolve("gone.sav"), byteArrayOf(1, 2, 3))
+                Files.write(firstFolder.resolve("edited.sav"), byteArrayOf(4, 5, 6))
+                Files.write(firstFolder.resolve("remote.sav"), byteArrayOf(10, 11))
+                Files.createDirectories(firstFolder.resolve("old"))
+                Files.write(firstFolder.resolve("old/renamed.sav"), byteArrayOf(7, 8, 9))
+                syncOnce(firstStore, firstIdentity, profile, secondStore, secondIdentity, secondProfile)
+                assertTrue(Files.exists(secondFolder.resolve("old/renamed.sav")))
+
+                // Outside the app: two deletes and one move.
+                Files.delete(secondFolder.resolve("gone.sav"))
+                Files.delete(secondFolder.resolve("edited.sav"))
+                Files.delete(secondFolder.resolve("remote.sav"))
+                Files.createDirectories(secondFolder.resolve("new"))
+                Files.move(secondFolder.resolve("old/renamed.sav"), secondFolder.resolve("new/renamed.sav"))
+                syncOnce(firstStore, firstIdentity, profile, secondStore, secondIdentity, secondProfile)
+
+                // Deletes stay on this device only: the other device keeps its copies.
+                assertContentEquals(byteArrayOf(1, 2, 3), Files.readAllBytes(firstFolder.resolve("gone.sav")))
+                assertContentEquals(byteArrayOf(4, 5, 6), Files.readAllBytes(firstFolder.resolve("edited.sav")))
+                for (path in listOf("gone.sav", "edited.sav")) {
+                    assertTrue(secondStore.localActiveSyncException(folder.folderId, path, secondIdentity.deviceId))
+                    assertFalse(secondStore.fileVersion(folder.folderId, path)!!.deleted)
+                    assertFalse(Files.exists(secondFolder.resolve(path)))
+                }
+                // The move is shared, so the other device does not end up with both names.
+                assertFalse(Files.exists(firstFolder.resolve("old/renamed.sav")))
+                assertContentEquals(byteArrayOf(7, 8, 9), Files.readAllBytes(firstFolder.resolve("new/renamed.sav")))
+                assertFalse(secondStore.localActiveSyncException(folder.folderId, "old/renamed.sav", secondIdentity.deviceId))
+
+                // A removed path is not downloaded again, even when the other device changes it.
+                Files.write(firstFolder.resolve("edited.sav"), byteArrayOf(4, 5, 6, 7))
+                syncOnce(firstStore, firstIdentity, profile, secondStore, secondIdentity, secondProfile)
+                assertFalse(Files.exists(secondFolder.resolve("edited.sav")))
+
+                // Putting the file back (say, from the bin) lets the path sync again, and the newer copy arrives.
+                Files.write(secondFolder.resolve("edited.sav"), byteArrayOf(4, 5, 6))
+                syncOnce(firstStore, firstIdentity, profile, secondStore, secondIdentity, secondProfile)
+                syncOnce(firstStore, firstIdentity, profile, secondStore, secondIdentity, secondProfile)
+                assertFalse(secondStore.localActiveSyncException(folder.folderId, "edited.sav", secondIdentity.deviceId))
+                assertContentEquals(byteArrayOf(4, 5, 6, 7), Files.readAllBytes(secondFolder.resolve("edited.sav")))
+                assertContentEquals(byteArrayOf(4, 5, 6, 7), Files.readAllBytes(firstFolder.resolve("edited.sav")))
+
+                // Deleted from all devices by the other device: the exclusion here is lifted too.
+                FileSyncEngine(firstStore, firstIdentity, profile).deleteFromAllDevices(folder.folderId, listOf("remote.sav"))
+                syncOnce(firstStore, firstIdentity, profile, secondStore, secondIdentity, secondProfile)
+                syncOnce(firstStore, firstIdentity, profile, secondStore, secondIdentity, secondProfile)
+                assertTrue(secondStore.fileVersion(folder.folderId, "remote.sav")!!.deleted)
+                assertFalse(secondStore.localActiveSyncException(folder.folderId, "remote.sav", secondIdentity.deviceId))
+
+                // The folder's file list shows removed files so they can be deleted from every device.
+                val secondEngine = FileSyncEngine(secondStore, secondIdentity, secondProfile)
+                val managed = secondEngine.managedFiles(folder.folderId).associateBy { it.relativePath }
+                assertTrue(managed.getValue("gone.sav").removedFromThisDevice)
+                assertFalse(managed.getValue("gone.sav").onThisDevice)
+                assertFalse(managed.getValue("new/renamed.sav").removedFromThisDevice)
+                assertFalse("old/renamed.sav" in managed)
+
+                secondEngine.deleteFromAllDevices(folder.folderId, listOf("gone.sav"))
+                assertTrue(secondStore.fileVersion(folder.folderId, "gone.sav")!!.deleted)
+                assertFalse(secondStore.localActiveSyncException(folder.folderId, "gone.sav", secondIdentity.deviceId))
+                syncOnce(firstStore, firstIdentity, profile, secondStore, secondIdentity, secondProfile)
+                assertFalse(Files.exists(firstFolder.resolve("gone.sav")))
+
+                // Switched off, a delete outside the app is shared with every device again.
+                secondStore.setKeepOtherCopiesOnLocalDelete(folder.folderId, secondIdentity.deviceId, false)
+                assertFalse(secondStore.folders(profile.groupId, secondIdentity.deviceId).single().keepOtherCopiesOnLocalDelete)
+                Files.delete(secondFolder.resolve("new/renamed.sav"))
+                syncOnce(firstStore, firstIdentity, profile, secondStore, secondIdentity, secondProfile)
+                assertFalse(Files.exists(firstFolder.resolve("new/renamed.sav")))
+                assertTrue(firstStore.unresolvedConflicts().isEmpty())
+                assertTrue(secondStore.unresolvedConflicts().isEmpty())
             }
         }
     }

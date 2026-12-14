@@ -2,6 +2,8 @@ package com.synctosh.app.mesh
 
 import com.syncdroid.shared.diagnostics.SyncLog
 import com.syncdroid.shared.sync.ScanHashCache
+import com.syncdroid.shared.sync.ScannedContent
+import com.syncdroid.shared.sync.detectOutsideMoves
 import com.syncdroid.shared.sync.isSyncIgnoredPath
 import com.syncdroid.shared.sync.IndexExportRange
 import com.syncdroid.shared.sync.FileSyncState
@@ -22,6 +24,8 @@ data class ManagedFile(
     val lastSyncedAtMillis: Long?,
     val sourceDeviceName: String,
     val onThisDevice: Boolean,
+    /** Removed from this device (in the app or outside it) and kept from downloading again; other devices keep it. */
+    val removedFromThisDevice: Boolean = false,
 )
 
 data class FileSyncPlan(
@@ -87,8 +91,9 @@ class FileSyncEngine(
         val root = requireNotNull(configuredRoot(folderId))
         val names = store.devices(profile.groupId).associate { it.deviceId to it.displayName }
         return store.fileVersions(folderId).filterNot { it.deleted }.sortedBy { it.relativePath }.map {
+            val onThisDevice = Files.isRegularFile(root.resolve(it.relativePath))
             ManagedFile(it.relativePath, store.lastSyncedAt(it), names[it.originDeviceId] ?: it.originDeviceId.ifBlank { "Unknown device" },
-                Files.isRegularFile(root.resolve(it.relativePath)))
+                onThisDevice, !onThisDevice && store.localActiveSyncException(folderId, it.relativePath, identity.deviceId))
         }
     }
 
@@ -136,6 +141,10 @@ class FileSyncEngine(
                 version = version.version.increment(identity.deviceId), originDeviceId = identity.deviceId,
                 localSequence = sequence, purgeRecovery = permanent)), state.copy(maxSequence = sequence, metadataReceivedSequence = sequence,
                 contentAppliedSequence = sequence, updatedAtMillis = now))
+            // A file removed from this device only is now gone everywhere, so this path may sync again if recreated.
+            if (store.localActiveSyncException(folderId, version.relativePath, identity.deviceId)) {
+                store.recordSyncException(folderId, version.relativePath, active = false, signer = identity)
+            }
         }
     }
 
@@ -327,13 +336,52 @@ class FileSyncEngine(
             }
         }
         val scannedPaths = scanned.mapTo(mutableSetOf(), ScannedFile::relativePath)
+        // Peers drop records this device excludes only when they fetch a full index, so any change to what is
+        // excluded here gets a new index epoch below, as "Delete from this device" does.
+        var exclusionsChanged = false
+        scannedPaths.forEach { path ->
+            // A file is back at a path removed from this device (restored from the bin, or saved again): sync it again.
+            if (store.localActiveSyncException(folder.folderId, path, identity.deviceId)) {
+                store.recordSyncException(folder.folderId, path, active = false, signer = identity)
+                // Updates skipped while it was excluded must be fetched again.
+                store.forgetPeerIndexes(folder.folderId, identity.deviceId)
+                exclusionsChanged = true
+            }
+        }
+        val excludedHere = previous.keys.filterTo(mutableSetOf()) { path ->
+            path !in scannedPaths && store.localActiveSyncException(folder.folderId, path, identity.deviceId)
+        }
+        val movedAway = if (!folder.keepOtherCopiesOnLocalDelete) emptySet() else detectOutsideMoves(
+            missing = previous.values.filter {
+                it.relativePath !in scannedPaths && !it.deleted && !isSyncIgnoredPath(it.relativePath) && it.relativePath !in excludedHere
+            }.map { ScannedContent(it.relativePath, it.contentSha256, it.sizeBytes) },
+            appeared = scanned.filter { previous[it.relativePath]?.deleted ?: true }
+                .map { ScannedContent(it.relativePath, it.sha256, it.sizeBytes) },
+        ).keys
         previous.forEach { (path, old) ->
             if (path in scannedPaths) return@forEach
             if (isSyncIgnoredPath(path)) {
                 updated[path] = old
                 return@forEach
             }
-            updated[path] = if (old.deleted || store.localActiveSyncException(folder.folderId, path, identity.deviceId)) old else {
+            if (!old.deleted && path !in excludedHere && folder.keepOtherCopiesOnLocalDelete && path !in movedAway) {
+                // Deleted outside the app: same as "Delete from this device". Other devices keep their copies and this
+                // path stops downloading here until the user allows syncing again or deletes it from all devices.
+                // A rename or move (same content at a new path) is still shared, so other devices do not keep both names.
+                store.recordSyncException(folder.folderId, path, active = true, signer = identity)
+                exclusionsChanged = true
+                if (recordHistory) history.recordDetectedDeletion(old)
+                updated[path] = old
+                return@forEach
+            }
+            if (old.deleted && path in excludedHere) {
+                // Deleted on every device since it was removed here, so a file later made at this path may sync again.
+                store.recordSyncException(folder.folderId, path, active = false, signer = identity)
+                exclusionsChanged = true
+                updated[path] = old
+                return@forEach
+            }
+            updated[path] = if (old.deleted || path in excludedHere) old else {
                 changed = true
                 nextSequence++
                 old.copy(
@@ -363,6 +411,10 @@ class FileSyncEngine(
                 if (action == FileHistoryAction.DELETED) history.recordDetectedDeletion(version, now)
                 else history.recordChange(action, version, identity.deviceId, now)
             }
+        }
+        if (exclusionsChanged) {
+            val current = requireNotNull(store.folderIndexState(folder.folderId, identity.deviceId))
+            store.saveLocalIndex(emptyList(), current.copy(indexEpoch = randomEpoch()))
         }
     }
 

@@ -102,7 +102,7 @@ class MeshFolderRepository(
             }
             syncDao.upsertFolder(
                 announcement.toFolderEntity(
-                    deletionPolicy = existing?.deletionPolicy ?: "PROPAGATE",
+                    deletionPolicy = existing?.deletionPolicy ?: com.syncdroid.app.sync.FolderDeletionPolicy.OVERWRITE_ONLY.name,
                 ),
             )
             syncDao.insertFolderAnnouncement(announcement.toEntity())
