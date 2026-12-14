@@ -130,4 +130,28 @@ class MeshMapLayoutTest {
         assertFalse(layout.onGrid || layout.onRing, "widening again brings the web back")
         assertFalse(layout.overlaps())
     }
+    @Test fun theMapIsOnlyAsTallAsItsDevices() {
+        val nodes = listOf(MeshWebNode("me", 136, 60)) + (1..8).map { MeshWebNode("p$it", 136, 60) }
+        val layout = MeshWebLayout()
+        layout.update(nodes, (1..8).map { "me" to "p$it" }, 328, 300, 16)
+        layout.settle()
+        assertFalse(layout.onGrid)
+        val tops = nodes.map { layout.topLeft(it.id).second }
+        assertEquals(0, tops.min(), "no blank band above the highest device")
+        assertTrue(nodes.indices.maxOf { tops[it] + nodes[it].height } >= layout.mapHeight() - 1, "no blank band below the lowest")
+    }
+
+    @Test fun lastSeenIsShortOnPhones() {
+        val now = 1_800_000_000_000L
+        val minute = 60_000L
+        assertEquals(null, com.syncdroid.shared.ui.shortLastSeen(null, now))
+        assertEquals("<1m", com.syncdroid.shared.ui.shortLastSeen(now - 10_000, now))
+        assertEquals(null, com.syncdroid.shared.ui.shortLastSeen(now + 60 * minute, now), "a time ahead of the clock")
+        assertEquals("5m", com.syncdroid.shared.ui.shortLastSeen(now - 5 * minute, now))
+        assertEquals("3h", com.syncdroid.shared.ui.shortLastSeen(now - 3 * 60 * minute, now))
+        assertEquals("4d", com.syncdroid.shared.ui.shortLastSeen(now - 4 * 1440 * minute, now))
+        assertEquals("3w", com.syncdroid.shared.ui.shortLastSeen(now - 21 * 1440 * minute, now))
+        assertEquals("6mo", com.syncdroid.shared.ui.shortLastSeen(now - 190 * 1440 * minute, now))
+        assertEquals("2y", com.syncdroid.shared.ui.shortLastSeen(now - 800 * 1440 * minute, now))
+    }
 }

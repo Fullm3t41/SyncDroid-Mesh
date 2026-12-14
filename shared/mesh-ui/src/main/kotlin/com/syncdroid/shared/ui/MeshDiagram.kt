@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -32,10 +33,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import java.time.Instant
 import java.time.ZonedDateTime
@@ -65,6 +73,10 @@ internal data class MeshLine(val from: String, val to: String, val kind: MeshLin
 
 private const val LOCAL_NODE_ID = "\u0000this-device"
 private const val MAX_ANIMATION_FRAMES = 600
+/** Maps narrower than this, in dp, use the compact devices: every phone in portrait. */
+private const val COMPACT_BELOW = 480
+private const val COMPACT_LOCAL_CIRCLE = 40
+private const val COMPACT_PEER_RING = 34
 
 /**
  * Every line on the map. Sessions this device has, sessions between other devices, and for a
@@ -135,9 +147,12 @@ internal fun MeshDiagram(
         val width = constraints.maxWidth
         val padding = minOf(16.dp.roundToPx(), width / 4)
         val gap = 16.dp.roundToPx()
-        val nodeWidth = minOf(128.dp.roundToPx(), (width - padding * 2).coerceAtLeast(1))
+        // Phones and narrow windows get small circles with a one-line pill, so the map stays a
+        // readable web instead of a tall stack of wrapped names.
+        val compact = width < COMPACT_BELOW.dp.roundToPx()
+        val nodeWidth = minOf((if (compact) 120 else 128).dp.roundToPx(), (width - padding * 2).coerceAtLeast(1))
         val nodes = subcompose("devices") {
-            Column(
+            if (compact) CompactLocalNode(currentDevice, onRenameCurrentDevice, hub, spoke) else Column(
                 Modifier.combinedClickable(onClick = {}, onLongClick = onRenameCurrentDevice, onLongClickLabel = "Rename this device"),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
@@ -162,7 +177,7 @@ internal fun MeshDiagram(
                     color = muted, textAlign = TextAlign.Center, modifier = Modifier.background(surface))
             }
             ordered.forEach { peer ->
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                if (compact) CompactPeerNode(peer, phaseState, line, spoke) else Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Box(Modifier.size(52.dp), contentAlignment = Alignment.Center) {
                         if (peer.syncing) {
                             Canvas(Modifier.matchParentSize()) {
@@ -225,8 +240,9 @@ internal fun MeshDiagram(
             val (left, top) = web.topLeft(ids[i])
             ids[i] to Triple(left + padding + (webNodes[i].width - nodes[i].width) / 2, top + padding, nodes[i].width)
         }
-        val localCircle = 29.dp.roundToPx()
-        val peerCircle = 26.dp.roundToPx()
+        // Where each circle's centre sits below the top of its box.
+        val localCircle = (if (compact) COMPACT_LOCAL_CIRCLE / 2 else 29).dp.roundToPx()
+        val peerCircle = (if (compact) COMPACT_PEER_RING / 2 else 26).dp.roundToPx()
         fun centre(id: String): Offset {
             val (left, top, nodeWidthPx) = corners.getValue(id)
             return Offset(left + nodeWidthPx / 2f, (top + if (id == LOCAL_NODE_ID) localCircle else peerCircle).toFloat())
@@ -259,6 +275,143 @@ internal fun MeshDiagram(
                 node.place(left, top)
             }
         }
+    }
+}
+
+@Composable
+private fun CompactLocalNode(name: String, onRename: () -> Unit, hub: Color, spoke: Color) {
+    Column(
+        Modifier
+            .combinedClickable(onClick = {}, onLongClick = onRename, onLongClickLabel = "Rename this device")
+            .semantics(mergeDescendants = true) { contentDescription = "$name, this device" },
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Surface(
+            modifier = Modifier.size(COMPACT_LOCAL_CIRCLE.dp),
+            color = hub,
+            shape = CircleShape,
+            border = androidx.compose.foundation.BorderStroke(2.dp, spoke),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                // Sized in dp, not sp, so large text sizes do not clip the initials inside the circle.
+                Text(initialsOf(name), color = MaterialTheme.colorScheme.surface, style = MaterialTheme.typography.titleSmall,
+                    fontSize = with(LocalDensity.current) { 15.dp.toSp() }, maxLines = 1, softWrap = false)
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        MeshPill(name, null, emphasised = true)
+    }
+}
+
+@Composable
+private fun CompactPeerNode(peer: DiagramPeer, phaseState: State<Float>, line: Color, spoke: Color) {
+    val detail = when {
+        peer.syncing -> peer.syncProgress?.let { "Syncing ${(it.coerceIn(0f, 1f) * 100).toInt()}%" } ?: "Syncing"
+        peer.online -> "Online"
+        else -> lastSeenLabel(peer.lastOnlineAtMillis)
+    }
+    Column(
+        Modifier.semantics(mergeDescendants = true) { contentDescription = "${peer.name}, $detail" },
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(Modifier.size(COMPACT_PEER_RING.dp), contentAlignment = Alignment.Center) {
+            if (peer.syncing) {
+                Canvas(Modifier.matchParentSize()) {
+                    val inset = 1.5.dp.toPx()
+                    val stroke = 2.5.dp.toPx()
+                    drawCircle(color = line.copy(alpha = 0.35f), radius = size.minDimension / 2f - inset, style = Stroke(width = stroke))
+                    drawArc(color = spoke,
+                        startAngle = if (peer.syncProgress == null) phaseState.value - 90f else -90f,
+                        sweepAngle = peer.syncProgress?.let { 360f * it.coerceIn(0f, 1f) } ?: 105f,
+                        useCenter = false,
+                        topLeft = Offset(inset, inset),
+                        size = androidx.compose.ui.geometry.Size(size.width - inset * 2, size.height - inset * 2),
+                        style = Stroke(width = stroke, cap = StrokeCap.Round))
+                }
+            }
+            Surface(Modifier.size(26.dp), color = if (peer.online) spoke else MaterialTheme.colorScheme.surface, shape = CircleShape) {
+                Box(contentAlignment = Alignment.Center) {
+                    Text(peer.initials, style = MaterialTheme.typography.labelSmall, fontSize = with(LocalDensity.current) { 10.dp.toSp() },
+                        maxLines = 1, softWrap = false,
+                        color = if (peer.online) MaterialTheme.colorScheme.onSecondary else MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        // A filled circle already says the device is online, so the pill only adds sync progress
+        // or when an offline device was last seen.
+        val short = when {
+            peer.syncing -> peer.syncProgress?.let { "${(it.coerceIn(0f, 1f) * 100).toInt()}%" }
+            peer.online -> null
+            else -> shortLastSeen(peer.lastOnlineAtMillis)
+        }
+        MeshPill(peer.name, short, emphasised = false)
+    }
+}
+
+/** A device's name on one line, cut short if need be, with an optional short detail after it. */
+@Composable
+private fun MeshPill(name: String, detail: String?, emphasised: Boolean) {
+    // This device's pill is filled, which marks it out now that there is no "This device" line.
+    val fill = if (emphasised) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.surface
+    val ink = if (emphasised) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.onSurface
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = fill,
+        contentColor = ink,
+        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Layout(
+            content = {
+                Text(name, style = if (emphasised) MaterialTheme.typography.labelLarge else MaterialTheme.typography.labelMedium,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (detail != null) {
+                    Text(" · $detail", style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        color = ink.copy(alpha = 0.75f))
+                }
+            },
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+        ) { parts, constraints ->
+            // The name comes first: the detail gets what the name leaves, but never more than half
+            // of the pill, so at large text sizes the name is not squeezed down to "…".
+            val max = constraints.maxWidth
+            val nameWants = parts[0].maxIntrinsicWidth(constraints.maxHeight)
+            val detail = parts.getOrNull(1)?.let {
+                val room = maxOf(max - nameWants, max / 2)
+                it.measure(Constraints(maxWidth = minOf(it.maxIntrinsicWidth(constraints.maxHeight), room)))
+            }
+            val label = parts[0].measure(Constraints(maxWidth = (max - (detail?.width ?: 0)).coerceAtLeast(0)))
+            val height = maxOf(label.height, detail?.height ?: 0)
+            layout(label.width + (detail?.width ?: 0), height) {
+                label.place(0, (height - label.height) / 2)
+                detail?.place(label.width, (height - detail.height) / 2)
+            }
+        }
+    }
+}
+
+private fun initialsOf(name: String) = name.trim().split(Regex("\\s+"))
+    .filter(String::isNotBlank).take(2)
+    .joinToString("") { it.first().uppercase() }.ifBlank { "?" }
+
+/**
+ * How long ago an offline device was last seen, in a few characters ("5m", "3h", "4d", "2w",
+ * "6mo", "1y"), so the device's name keeps most of the pill. Screen readers get the full date.
+ */
+internal fun shortLastSeen(lastOnlineAtMillis: Long?, nowMillis: Long = System.currentTimeMillis()): String? {
+    // A time ahead of this device's clock says nothing useful; "now" beside an offline circle
+    // would read as online.
+    if (lastOnlineAtMillis == null || lastOnlineAtMillis > nowMillis + 60_000) return null
+    val minutes = ((nowMillis - lastOnlineAtMillis) / 60_000).coerceAtLeast(0)
+    val days = minutes / (60 * 24)
+    return when {
+        minutes < 1 -> "<1m"
+        minutes < 60 -> "${minutes}m"
+        minutes < 60 * 24 -> "${minutes / 60}h"
+        days < 14 -> "${days}d"
+        days < 60 -> "${days / 7}w"
+        days < 365 -> "${days / 30}mo"
+        else -> "${days / 365}y"
     }
 }
 

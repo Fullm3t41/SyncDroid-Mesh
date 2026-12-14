@@ -34,6 +34,11 @@ internal class MeshWebLayout {
     // Whether the grid is showing because the web could not settle without overlaps, as opposed
     // to the map being too narrow; only the first sticks while sizes change.
     private var gridFromOverlap = false
+    // The part of the layout area the map shows: from the top of the highest box to the bottom of
+    // the lowest, so the empty room the layout keeps for moving does not show as blank space.
+    // It only grows while the map moves, and shrinks to fit once it rests.
+    private var viewTop = 0.0
+    private var viewBottom = 0.0
 
     var width = 0
         private set
@@ -55,12 +60,17 @@ internal class MeshWebLayout {
         }
         // A map already on the grid stays on it while only sizes change: hopping back to the web
         // and then to the grid again each time a label changed made the map flicker.
-        val keepGrid = gridFromOverlap && nodes.map { it.id } == this.nodes.map { it.id } && cleanEdges == this.edges
+        // Widths change when the map switches between full and compact devices, which may well
+        // fit as a web, so that gets a fresh try.
+        val keepGrid = gridFromOverlap && nodes.map { it.id } == this.nodes.map { it.id } && cleanEdges == this.edges &&
+            nodes.map { it.width } == this.nodes.map { it.width }
+        val hadView = this.width > 0
         if (this.width > 0 && (width != this.width || height != this.height)) {
             val sx = width.toDouble() / this.width
             val sy = height.toDouble() / this.height
             x.keys.forEach { x[it] = x.getValue(it) * sx }
             y.keys.forEach { y[it] = y.getValue(it) * sy }
+            viewTop *= sy; viewBottom *= sy
         }
         this.nodes = nodes
         this.edges = cleanEdges
@@ -71,6 +81,7 @@ internal class MeshWebLayout {
         this.gridFromOverlap = false
         (x.keys - ids).toList().forEach { x.remove(it); y.remove(it); vx.remove(it); vy.remove(it) }
         nodes.forEachIndexed { index, node -> if (node.id !in x) place(index, node) }
+        if (hadView) growView() else fitView()
         // Without room for two grid columns, a web is a tall column with lines running behind the
         // labels (two boxes with only a gap between them still looked that way), so a window that
         // narrow gets the tidy grid instead. This is checked afresh on every update, so widening
@@ -162,6 +173,7 @@ internal class MeshWebLayout {
             moved = max(moved, hypot(nx - x.getValue(node.id), ny - y.getValue(node.id)))
             x[node.id] = nx; y[node.id] = ny
         }
+        easeView()
         return moved
     }
 
@@ -172,6 +184,7 @@ internal class MeshWebLayout {
             quiet = if (step() < SETTLED) quiet + 1 else 0
             if (quiet >= 10) break
         }
+        fitView()
         if (overlaps()) useFallback(fromOverlap = true)
     }
 
@@ -179,16 +192,40 @@ internal class MeshWebLayout {
     fun atRest(lastMove: Double): Boolean = lastMove < SETTLED
 
     /** Called when an animated update has stopped moving, in case it rested in a tangle. */
-    fun finish() { if (overlaps()) useFallback(fromOverlap = true) }
+    fun finish() {
+        fitView()
+        if (overlaps()) useFallback(fromOverlap = true)
+    }
+
+    private fun fitView() {
+        viewTop = nodes.minOf { y.getValue(it.id) - it.height / 2.0 }
+        viewBottom = nodes.maxOf { y.getValue(it.id) + it.height / 2.0 }
+    }
+
+    /**
+     * While the map moves, the view grows at once to keep every box in sight, but shrinks only a
+     * little each step, so a row that empties closes up smoothly instead of snapping shut at rest.
+     */
+    private fun easeView() {
+        val top = nodes.minOf { y.getValue(it.id) - it.height / 2.0 }
+        val bottom = nodes.maxOf { y.getValue(it.id) + it.height / 2.0 }
+        viewTop = if (top < viewTop) top else viewTop + (top - viewTop) * VIEW_EASE
+        viewBottom = if (bottom > viewBottom) bottom else viewBottom + (bottom - viewBottom) * VIEW_EASE
+    }
+
+    private fun growView() {
+        viewTop = min(viewTop, nodes.minOf { y.getValue(it.id) - it.height / 2.0 })
+        viewBottom = max(viewBottom, nodes.maxOf { y.getValue(it.id) + it.height / 2.0 })
+    }
 
     /** The top-left corner of a device's label box. */
     fun topLeft(id: String): Pair<Int, Int> {
         val node = nodes.first { it.id == id }
         fallback?.let { plan -> return plan.positions[nodes.indexOf(node)].let { it.x to it.y } }
-        return (x.getValue(id) - node.width / 2.0).toInt() to (y.getValue(id) - node.height / 2.0).toInt()
+        return (x.getValue(id) - node.width / 2.0).toInt() to (y.getValue(id) - node.height / 2.0 - viewTop).toInt()
     }
 
-    fun mapHeight(): Int = fallback?.height ?: height
+    fun mapHeight(): Int = fallback?.height ?: ceil(viewBottom - viewTop).toInt()
 
     /** The map is showing the grid, where lines would run through the boxes, so none are drawn. */
     val onGrid: Boolean get() = fallback?.radial == false
@@ -242,6 +279,7 @@ internal class MeshWebLayout {
         private const val MAX_FORCE = 30.0
         private const val MAX_SPEED = 24.0
         private const val SETTLED = 0.2
+        private const val VIEW_EASE = 0.15
         private val GOLDEN_ANGLE = PI * (3 - sqrt(5.0))
 
         private fun inside(centre: Double, size: Int, span: Int) =

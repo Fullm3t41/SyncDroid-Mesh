@@ -118,8 +118,9 @@ class UiWorkflowTest {
                 SyncDroidTheme { LocalMesh("Odin2 Mini", peers, modifier = Modifier.width(340.dp).verticalScroll(rememberScrollState())) }
             }
         }
-        val labels = (names + "Odin2 Mini" + "Syncing 42%").map {
-            compose.onNodeWithText(it, useUnmergedTree = true).getUnclippedBoundsInRoot()
+        // A phone-width map shows the short "42%" in the device's pill.
+        val labels = (names + "Odin2 Mini" + "42%").map {
+            compose.onNodeWithText(it, substring = it == "42%", useUnmergedTree = true).getUnclippedBoundsInRoot()
         }
         labels.forEachIndexed { i, a ->
             for (b in labels.take(i)) {

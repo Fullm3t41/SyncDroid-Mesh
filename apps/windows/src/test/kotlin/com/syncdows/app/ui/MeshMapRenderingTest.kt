@@ -13,7 +13,7 @@ class MeshMapRenderingTest {
     @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
     @Test fun rendersLongNamesAndDetailsAtWideAndNarrowWidths() {
         SwingUtilities.invokeAndWait {
-            for ((width, scale) in listOf(900 to 1f, 380 to 1.5f)) {
+            for ((width, scale) in listOf(900 to 1f, 380 to 1.5f, 360 to 1f)) {
                 val scene = ImageComposeScene(width = width, height = 1800, density = Density(1f, scale)) {
                     MaterialTheme {
                         Column {
