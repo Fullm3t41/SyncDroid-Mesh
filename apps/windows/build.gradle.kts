@@ -42,7 +42,7 @@ compose.desktop {
         mainClass = "com.syncdows.app.MainKt"
 
         nativeDistributions {
-            modules("java.sql", "java.naming", "java.logging", "java.xml", "java.net.http", "jdk.crypto.ec")
+            modules("java.sql", "java.naming", "java.logging", "java.xml", "java.net.http", "jdk.crypto.ec", "jdk.security.auth")
             targetFormats(TargetFormat.Exe, TargetFormat.Msi)
             packageName = "SyncDows"
             // jpackage requires a non-zero first component even while the product is pre-1.0.
