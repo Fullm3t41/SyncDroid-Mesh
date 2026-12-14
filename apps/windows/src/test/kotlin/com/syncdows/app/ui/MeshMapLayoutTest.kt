@@ -37,7 +37,7 @@ class MeshMapLayoutTest {
     }
 
     @Test fun webSettlesWithoutOverlapsInsideTheMapAtEveryWindowSize() {
-        for (width in listOf(160, 320, 400, 640, 900, 1400)) {
+        for (width in listOf(160, 300, 320, 350, 400, 640, 900, 1400)) {
             for (peers in listOf(0, 1, 2, 3, 5, 8, 13, 24)) {
                 val nodes = (0..peers).map { MeshWebNode(if (it == 0) "me" else "p$it", 120 + (it % 3) * 10, 90 + (it % 4) * 20) }
                 val edges = (1..peers).flatMap { i -> listOfNotNull("me" to "p$i", if (i > 1) "p$i" to "p${i - 1}" else null) }
@@ -114,5 +114,20 @@ class MeshMapLayoutTest {
         assertEquals(MeshLineKind.Syncing, kind(me, "nas"))
         assertEquals(null, kind(me, "mac"), "a device linked to others needs no line back to this one")
         assertEquals(lines.size, lines.map { setOf(it.from, it.to) }.distinct().size, "each pair is drawn once")
+    }
+    @Test fun narrowingThenWideningTheWindowBringsTheWebBack() {
+        val nodes = listOf(MeshWebNode("me", 140, 100)) + (1..4).map { MeshWebNode("p$it", 140, 100) }
+        val edges = listOf("me" to "p1", "p1" to "p2", "me" to "p3", "p3" to "p4")
+        val layout = MeshWebLayout()
+        layout.update(nodes, edges, 900, 300, 16)
+        layout.settle()
+        assertFalse(layout.onGrid || layout.onRing, "a wide window shows the web")
+        layout.update(nodes, edges, 250, 300, 16)
+        assertTrue(layout.onGrid || layout.onRing, "too narrow for two boxes across")
+        assertFalse(layout.onGrid && layout.onRing)
+        layout.update(nodes, edges, 900, 300, 16)
+        layout.settle()
+        assertFalse(layout.onGrid || layout.onRing, "widening again brings the web back")
+        assertFalse(layout.overlaps())
     }
 }

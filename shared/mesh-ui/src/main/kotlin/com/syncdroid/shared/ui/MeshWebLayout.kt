@@ -31,6 +31,9 @@ internal class MeshWebLayout {
     private var edges: List<Pair<String, String>> = emptyList()
     private var gap = 16
     private var fallback: MeshMapPlan? = null
+    // Whether the grid is showing because the web could not settle without overlaps, as opposed
+    // to the map being too narrow; only the first sticks while sizes change.
+    private var gridFromOverlap = false
 
     var width = 0
         private set
@@ -52,7 +55,7 @@ internal class MeshWebLayout {
         }
         // A map already on the grid stays on it while only sizes change: hopping back to the web
         // and then to the grid again each time a label changed made the map flicker.
-        val keepGrid = fallback != null && nodes.map { it.id } == this.nodes.map { it.id } && cleanEdges == this.edges
+        val keepGrid = gridFromOverlap && nodes.map { it.id } == this.nodes.map { it.id } && cleanEdges == this.edges
         if (this.width > 0 && (width != this.width || height != this.height)) {
             val sx = width.toDouble() / this.width
             val sy = height.toDouble() / this.height
@@ -65,12 +68,16 @@ internal class MeshWebLayout {
         this.height = height
         this.gap = gap
         this.fallback = null
+        this.gridFromOverlap = false
         (x.keys - ids).toList().forEach { x.remove(it); y.remove(it); vx.remove(it); vy.remove(it) }
         nodes.forEachIndexed { index, node -> if (node.id !in x) place(index, node) }
-        // With room for only one box across, a web is a tall column with lines running through
-        // the boxes, so a window that narrow gets the tidy grid instead.
+        // Without room for two grid columns, a web is a tall column with lines running behind the
+        // labels (two boxes with only a gap between them still looked that way), so a window that
+        // narrow gets the tidy grid instead. This is checked afresh on every update, so widening
+        // the window brings the web back.
         val columns = (width - gap) / (nodes.maxOf { it.width } + gap)
-        if (keepGrid || (nodes.size > 2 && columns < 2)) useFallback()
+        if (keepGrid) useFallback(fromOverlap = true)
+        else if (nodes.size > 2 && columns < 2) useFallback(fromOverlap = false)
         return true
     }
 
@@ -165,14 +172,14 @@ internal class MeshWebLayout {
             quiet = if (step() < SETTLED) quiet + 1 else 0
             if (quiet >= 10) break
         }
-        if (overlaps()) useFallback()
+        if (overlaps()) useFallback(fromOverlap = true)
     }
 
     /** Whether the map has come to rest; used to stop animating. */
     fun atRest(lastMove: Double): Boolean = lastMove < SETTLED
 
     /** Called when an animated update has stopped moving, in case it rested in a tangle. */
-    fun finish() { if (overlaps()) useFallback() }
+    fun finish() { if (overlaps()) useFallback(fromOverlap = true) }
 
     /** The top-left corner of a device's label box. */
     fun topLeft(id: String): Pair<Int, Int> {
@@ -184,7 +191,13 @@ internal class MeshWebLayout {
     fun mapHeight(): Int = fallback?.height ?: height
 
     /** The map is showing the grid, where lines would run through the boxes, so none are drawn. */
-    val onGrid: Boolean get() = fallback != null
+    val onGrid: Boolean get() = fallback?.radial == false
+
+    /**
+     * The map is showing a ring around this device: lines from this device to each other device
+     * stay clear, but lines between other devices would cross the middle, so only the first are drawn.
+     */
+    val onRing: Boolean get() = fallback?.radial == true
 
     internal fun overlaps(): Boolean {
         for (i in nodes.indices) for (j in 0 until i) {
@@ -196,7 +209,8 @@ internal class MeshWebLayout {
         return false
     }
 
-    private fun useFallback() {
+    private fun useFallback(fromOverlap: Boolean) {
+        gridFromOverlap = fromOverlap
         val nodeWidth = nodes.maxOf { it.width }
         fallback = planMeshMap(width, nodeWidth, nodes.map { it.height }, gap, gap, height).let { plan ->
             // The grid is laid out for the widest box; centre narrower boxes in their cell.
