@@ -1881,6 +1881,15 @@ internal fun ChatScreen(
     var copyConfirmationToken by remember { mutableIntStateOf(0) }
     val clipboard = LocalClipboardManager.current
     val listState = rememberLazyListState()
+    // Older messages open for this visit only: leaving the chat closes them again.
+    var showEarlier by rememberSaveable { mutableStateOf(false) }
+    var toggledYears by remember { mutableStateOf(emptySet<Int>()) }
+    val timeline = remember(messages, showEarlier, toggledYears) {
+        com.syncdroid.shared.ui.chatTimeline(
+            messages, ChatMessageEntity::createdAtMillis, ChatMessageEntity::messageId,
+            System.currentTimeMillis(), java.time.ZoneId.systemDefault(), showEarlier, toggledYears,
+        )
+    }
     fun sendDraft() {
         val message = draft.trim()
         if (message.isNotEmpty()) {
@@ -1889,7 +1898,7 @@ internal fun ChatScreen(
         }
     }
     LaunchedEffect(messages.lastOrNull()?.messageId) {
-        if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
+        if (timeline.isNotEmpty()) listState.animateScrollToItem(timeline.lastIndex)
     }
     LaunchedEffect(copyConfirmationToken) {
         if (showCopiedConfirmation) {
@@ -1961,7 +1970,19 @@ internal fun ChatScreen(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 18.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp),
             ) {
-                items(messages, key = ChatMessageEntity::messageId) { message ->
+                items(timeline, key = { it.key }) { item ->
+                    if (item !is com.syncdroid.shared.ui.ChatTimelineItem.Message) {
+                        com.syncdroid.shared.ui.ChatHistoryRow(
+                            item,
+                            onToggleEarlier = {
+                                showEarlier = !showEarlier
+                                toggledYears = emptySet()
+                            },
+                            onToggleYear = { year -> toggledYears = if (year in toggledYears) toggledYears - year else toggledYears + year },
+                        )
+                        return@items
+                    }
+                    val message = item.message
                     ChatMessageRow(
                         message = message,
                         authorName = deviceNames[message.authorDeviceId]

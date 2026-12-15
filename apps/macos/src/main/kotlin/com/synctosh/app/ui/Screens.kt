@@ -733,6 +733,15 @@ fun ChatScreen(
     val clipboard = LocalClipboardManager.current
     val listState = rememberLazyListState()
     val ordered = messages.sortedWith(compareBy(MeshChatMessage::createdAtMillis, MeshChatMessage::messageId))
+    // Older messages open for this visit only: leaving the chat closes them again.
+    var showEarlier by remember { mutableStateOf(false) }
+    var toggledYears by remember { mutableStateOf(emptySet<Int>()) }
+    val timeline = remember(ordered, showEarlier, toggledYears) {
+        com.syncdroid.shared.ui.chatTimeline(
+            ordered, MeshChatMessage::createdAtMillis, MeshChatMessage::messageId,
+            System.currentTimeMillis(), ZoneId.systemDefault(), showEarlier, toggledYears,
+        )
+    }
     val latestDropFiles by androidx.compose.runtime.rememberUpdatedState(onDropFiles)
     val latestMeshAvailable by androidx.compose.runtime.rememberUpdatedState(meshAvailable)
     LaunchedEffect(meshAvailable) { if (!meshAvailable) dropActive = false }
@@ -766,7 +775,7 @@ fun ChatScreen(
     }
 
     LaunchedEffect(ordered.lastOrNull()?.messageId) {
-        if (ordered.isNotEmpty()) listState.animateScrollToItem(ordered.lastIndex)
+        if (timeline.isNotEmpty()) listState.animateScrollToItem(timeline.lastIndex)
     }
     LaunchedEffect(copyToken) {
         if (copied) {
@@ -809,7 +818,19 @@ fun ChatScreen(
                     contentPadding = PaddingValues(horizontal = 22.dp, vertical = 20.dp),
                     verticalArrangement = Arrangement.spacedBy(17.dp),
                 ) {
-                    items(ordered, key = MeshChatMessage::messageId) { message ->
+                    items(timeline, key = { it.key }) { item ->
+                        if (item !is com.syncdroid.shared.ui.ChatTimelineItem.Message) {
+                            com.syncdroid.shared.ui.ChatHistoryRow(
+                                item,
+                                onToggleEarlier = {
+                                    showEarlier = !showEarlier
+                                    toggledYears = emptySet()
+                                },
+                                onToggleYear = { year -> toggledYears = if (year in toggledYears) toggledYears - year else toggledYears + year },
+                            )
+                            return@items
+                        }
+                        val message = item.message
                         val ours = message.authorDeviceId == currentDeviceId
                         val author = if (ours) "You" else deviceNames[message.authorDeviceId]
                             ?: message.authorDeviceId.take(8)

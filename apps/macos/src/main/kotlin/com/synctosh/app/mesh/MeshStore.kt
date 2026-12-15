@@ -5,6 +5,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import com.syncdroid.shared.sync.TransferDirection
 import com.syncdroid.shared.sync.RecentFileTransfer
 import com.syncdroid.shared.sync.RECENT_TRANSFERS_PER_FOLDER
+import com.syncdroid.shared.protocol.ChatSentMark
 import com.syncdroid.shared.protocol.acceptsRemovedSignerItem
 import com.syncdroid.shared.protocol.acceptsRemovedSignerMembership
 import com.syncdroid.shared.protocol.causallyLatest
@@ -283,15 +284,55 @@ class MeshStore(databasePath: Path = defaultDatabasePath()) : AutoCloseable {
     }
 
     @Synchronized
-    fun exportBundle(): MeshStateBundle {
+    /**
+     * The mesh state to send. With [chatAfterLocalOrder] the chat holds only messages that reached
+     * this device after it, up to [chatThroughLocalOrder]; without it, the whole recent history.
+     */
+    fun exportBundle(chatAfterLocalOrder: Long? = null, chatThroughLocalOrder: Long = Long.MAX_VALUE): MeshStateBundle {
         val profile = requireNotNull(profile()) { "No mesh exists" }
         return MeshStateBundle(
             profile.groupName,
             membershipEvents(profile.groupId),
             folderAnnouncements(profile.groupId),
             syncExceptionEvents(profile.groupId),
-            chatMessages = newestChatWithinBudget(chatMessages(profile.groupId)) { it.body.length },
+            chatMessages = newestChatWithinBudget(
+                chatMessages(profile.groupId, afterLocalOrder = chatAfterLocalOrder, throughLocalOrder = chatThroughLocalOrder),
+            ) { it.body.length },
         )
+    }
+
+    /**
+     * The newest local order of this mesh's chat: the order messages reached this device, which
+     * SQLite keeps as the row id. Messages are never deleted or replaced, so it only grows.
+     */
+    @Synchronized
+    fun newestChatLocalOrder(groupId: String): Long = connection.prepareStatement(
+        "SELECT COALESCE(MAX(rowid), 0) FROM chat_messages WHERE group_id = ?",
+    ).use { statement ->
+        statement.setString(1, groupId)
+        statement.executeQuery().use { rows -> if (rows.next()) rows.getLong(1) else 0L }
+    }
+
+    /** Which chat messages [deviceId] has been sent; null when this device has no record of it. */
+    @Synchronized
+    fun chatSentMark(groupId: String, deviceId: String): ChatSentMark? = connection.prepareStatement(
+        "SELECT through_local_order, full_sent_at_millis FROM chat_sent_marks WHERE group_id = ? AND device_id = ?",
+    ).use { statement ->
+        statement.setString(1, groupId); statement.setString(2, deviceId)
+        statement.executeQuery().use { rows -> if (rows.next()) ChatSentMark(rows.getLong(1), rows.getLong(2)) else null }
+    }
+
+    @Synchronized
+    fun saveChatSentMark(groupId: String, deviceId: String, mark: ChatSentMark) {
+        connection.prepareStatement(
+            """INSERT INTO chat_sent_marks(group_id, device_id, through_local_order, full_sent_at_millis) VALUES (?, ?, ?, ?)
+               ON CONFLICT(group_id, device_id) DO UPDATE SET
+                 through_local_order = excluded.through_local_order, full_sent_at_millis = excluded.full_sent_at_millis""",
+        ).use { statement ->
+            statement.setString(1, groupId); statement.setString(2, deviceId)
+            statement.setLong(3, mark.throughLocalOrder); statement.setLong(4, mark.fullSentAtMillis)
+            statement.executeUpdate()
+        }
     }
 
     @Synchronized
@@ -363,7 +404,12 @@ class MeshStore(databasePath: Path = defaultDatabasePath()) : AutoCloseable {
     fun applyChat(message: MeshChatMessage): Boolean = transaction { applyChatLocked(message) }
 
     @Synchronized
-    fun chatMessages(groupId: String, limit: Int = MAX_REPLICATED_CHAT_MESSAGES): List<MeshChatMessage> =
+    fun chatMessages(
+        groupId: String,
+        limit: Int = MAX_REPLICATED_CHAT_MESSAGES,
+        afterLocalOrder: Long? = null,
+        throughLocalOrder: Long = Long.MAX_VALUE,
+    ): List<MeshChatMessage> =
         connection.prepareStatement(
             """SELECT message_id, group_id, author_device_id, body, created_at_millis, signature,
                       attachment_file_name, attachment_media_type, attachment_size_bytes,
@@ -372,11 +418,14 @@ class MeshStore(databasePath: Path = defaultDatabasePath()) : AutoCloseable {
                  SELECT message_id, group_id, author_device_id, body, created_at_millis, signature,
                         attachment_file_name, attachment_media_type, attachment_size_bytes,
                         attachment_sha256, attachment_expires_at_millis
-                 FROM chat_messages WHERE group_id = ?
+                 FROM chat_messages WHERE group_id = ? AND rowid > ? AND rowid <= ?
                  ORDER BY created_at_millis DESC, message_id DESC LIMIT ?
                ) ORDER BY created_at_millis, message_id""",
         ).use { statement ->
-            statement.setString(1, groupId); statement.setInt(2, limit.coerceIn(1, MAX_REPLICATED_CHAT_MESSAGES))
+            statement.setString(1, groupId)
+            statement.setLong(2, afterLocalOrder ?: -1L)
+            statement.setLong(3, throughLocalOrder)
+            statement.setInt(4, limit.coerceIn(1, MAX_REPLICATED_CHAT_MESSAGES))
             statement.executeQuery().use { rows -> buildList {
                 while (rows.next()) add(MeshChatMessage(
                     rows.getString(1), rows.getString(2), rows.getString(3),
@@ -1804,6 +1853,9 @@ class MeshStore(databasePath: Path = defaultDatabasePath()) : AutoCloseable {
                 folder_id TEXT NOT NULL, relative_path TEXT NOT NULL, content_sha256 TEXT NOT NULL,
                 version_json TEXT NOT NULL, synced_at INTEGER NOT NULL, PRIMARY KEY(folder_id, relative_path))""")
             statement.executeUpdate("CREATE INDEX IF NOT EXISTS index_file_versions_sequence ON file_versions(folder_id, local_sequence)")
+            statement.executeUpdate("""CREATE TABLE IF NOT EXISTS chat_sent_marks(
+                group_id TEXT NOT NULL, device_id TEXT NOT NULL, through_local_order INTEGER NOT NULL,
+                full_sent_at_millis INTEGER NOT NULL, PRIMARY KEY(group_id, device_id))""")
             statement.executeUpdate("CREATE INDEX IF NOT EXISTS index_remote_file_versions_sequence ON remote_file_versions(folder_id, device_id, remote_sequence)")
             statement.executeUpdate("CREATE INDEX IF NOT EXISTS index_file_history_created ON file_history(created_at_millis)")
             statement.executeUpdate("CREATE INDEX IF NOT EXISTS index_file_history_recovery ON file_history(recoverable_until_millis)")

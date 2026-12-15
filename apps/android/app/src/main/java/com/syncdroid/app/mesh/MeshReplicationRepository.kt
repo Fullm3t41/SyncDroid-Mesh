@@ -23,15 +23,29 @@ class MeshReplicationRepository(
     private val chat = MeshChatRepository(database, signer)
     private val chatDao = database.chatDao()
 
-    suspend fun export(groupId: String, groupName: String): MeshStateBundle = MeshStateBundle(
+    /**
+     * The mesh state to send. With [chatAfterLocalOrder] the chat holds only messages that reached
+     * this device after it, up to [chatThroughLocalOrder]; without it, the whole recent history.
+     */
+    suspend fun export(
+        groupId: String,
+        groupName: String,
+        chatAfterLocalOrder: Long? = null,
+        chatThroughLocalOrder: Long = Long.MAX_VALUE,
+    ): MeshStateBundle = MeshStateBundle(
         groupName = groupName,
         membershipEvents = meshDao.membershipEvents(groupId).map(MembershipEventEntity::toDomain),
         folderAnnouncements = syncDao.folderAnnouncements(groupId).map(FolderAnnouncementEntity::toDomain),
         syncExceptionEvents = syncDao.syncExceptionEvents(groupId).map(SyncExceptionEventEntity::toDomain),
         chatMessages = newestChatWithinBudget(
-            chatDao.recentMessages(groupId, MAX_REPLICATED_CHAT_MESSAGES).asReversed().map { it.toDomain() },
+            (if (chatAfterLocalOrder == null) chatDao.recentMessages(groupId, MAX_REPLICATED_CHAT_MESSAGES)
+            else chatDao.messagesAddedBetween(groupId, chatAfterLocalOrder, chatThroughLocalOrder, MAX_REPLICATED_CHAT_MESSAGES))
+                .asReversed().map { it.toDomain() },
         ) { it.body.length },
     )
+
+    /** The local order of the newest chat message held here; see [ChatDao.newestLocalOrder]. */
+    suspend fun newestChatLocalOrder(groupId: String): Long = chatDao.newestLocalOrder(groupId)
 
     suspend fun receive(bundle: MeshStateBundle): MeshReceiveResult {
         require(bundle.membershipEvents.isNotEmpty()) { "A mesh bundle must include its membership proof" }

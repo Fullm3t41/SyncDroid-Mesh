@@ -124,11 +124,19 @@ class MeshFileSyncSession(
         history.cleanupExpired()
         cleanupStaleTransfers(store, transferCache())
         val metadataCountBefore = store.exportBundle().replicatedItemCount()
-        connection.send(MeshSessionCodec.encode(MeshSessionMessage.Metadata(MeshWireCodec.encode(store.exportBundle()))))
+        val chatPlan = com.syncdroid.shared.protocol.planChatSend(
+            store.chatSentMark(profile.groupId, remoteDeviceId),
+            store.newestChatLocalOrder(profile.groupId),
+            System.currentTimeMillis(),
+        )
+        val bundle = store.exportBundle(chatPlan.afterLocalOrder, chatPlan.markOnceReceived.throughLocalOrder)
+        connection.send(MeshSessionCodec.encode(MeshSessionMessage.Metadata(MeshWireCodec.encode(bundle))))
         val remoteMetadata = connection.receiveSession<MeshSessionMessage.Metadata>()
         onPeerAnswered()
         store.importBundle(MeshWireCodec.decode(remoteMetadata.bundle))
         exchangeFolderKeys(connection)
+        // The peer sends its folder keys only after it has taken in our mesh state, chat included.
+        store.saveChatSentMark(profile.groupId, remoteDeviceId, chatPlan.markOnceReceived)
         val chatMessages = store.chatMessages(profile.groupId)
         chatAttachments.cleanupExpired(chatMessages)
         val missingAttachments = chatAttachments.missing(chatMessages)
@@ -410,11 +418,11 @@ private suspend inline fun <reified T : MeshSessionMessage> AuthenticatedPeerCon
 /** The peer already has a session with this device, so this connection was a duplicate rather than a failed sync. */
 internal class PeerSessionBusyException : IllegalStateException(MESH_SESSION_BUSY_REASON)
 
-/** Declines a duplicate session so the peer sees a collision instead of a failed sync. */
 /** Ends this sync from outside it, telling the peer this device is busy. Returns at once. */
 internal fun AuthenticatedPeerConnection.stepAsideAsBusy() =
     stepAside(MeshSessionCodec.encode(MeshSessionMessage.Error(MESH_SESSION_BUSY_REASON)))
 
+/** Declines a duplicate session so the peer sees a collision instead of a failed sync. */
 internal suspend fun AuthenticatedPeerConnection.declineAsBusy() {
     runCatching { send(MeshSessionCodec.encode(MeshSessionMessage.Error(MESH_SESSION_BUSY_REASON))) }
     // Closing with the peer's opening message unread resets the connection, and Windows then
