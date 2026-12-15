@@ -53,6 +53,20 @@ interface ChatDao {
     @Query("SELECT * FROM chat_messages WHERE groupId = :groupId ORDER BY createdAtMillis DESC, messageId DESC LIMIT :limit")
     suspend fun recentMessages(groupId: String, limit: Int): List<ChatMessageEntity>
 
+    /**
+     * The newest local order of this mesh's chat: the order messages reached this device, which
+     * SQLite keeps as the row id. Messages are never deleted or replaced, so it only grows.
+     */
+    @Query("SELECT COALESCE(MAX(rowid), 0) FROM chat_messages WHERE groupId = :groupId")
+    suspend fun newestLocalOrder(groupId: String): Long
+
+    /** The newest [limit] messages that reached this device after [afterLocalOrder], up to [throughLocalOrder]. */
+    @Query(
+        "SELECT * FROM chat_messages WHERE groupId = :groupId AND rowid > :afterLocalOrder AND rowid <= :throughLocalOrder " +
+            "ORDER BY createdAtMillis DESC, messageId DESC LIMIT :limit",
+    )
+    suspend fun messagesAddedBetween(groupId: String, afterLocalOrder: Long, throughLocalOrder: Long, limit: Int): List<ChatMessageEntity>
+
     @Query("SELECT * FROM chat_messages WHERE groupId = :groupId AND messageId = :messageId LIMIT 1")
     suspend fun getMessage(groupId: String, messageId: String): ChatMessageEntity?
 

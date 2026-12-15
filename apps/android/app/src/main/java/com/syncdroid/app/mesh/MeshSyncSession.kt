@@ -96,6 +96,7 @@ class MeshSyncSession(
     private val lowStorageApprovals = LowStorageApprovalStore(appContext)
     private val chatAttachments = ChatAttachmentStore(appContext, database)
     private val folderKeys = AndroidFolderKeyStore(appContext, syncDao)
+    private val chatSentMarks = ChatSentMarkStore(appContext)
 
     suspend fun run(connection: AuthenticatedPeerConnection): MeshSyncResult {
         val result = runFiles(connection)
@@ -134,9 +135,16 @@ class MeshSyncSession(
             "The connected device is not a trusted member of this mesh"
         }
 
-        val receiveResult = exchangeMetadata(connection)
+        val chatPlan = com.syncdroid.shared.protocol.planChatSend(
+            chatSentMarks.load(groupId, remoteDeviceId),
+            replication.newestChatLocalOrder(groupId),
+            System.currentTimeMillis(),
+        )
+        val receiveResult = exchangeMetadata(connection, chatPlan)
         onPeerAnswered()
         exchangeFolderKeys(connection)
+        // The peer sends its folder keys only after it has taken in our mesh state, chat included.
+        chatSentMarks.save(groupId, remoteDeviceId, chatPlan.markOnceReceived)
         chatAttachments.cleanupExpired(groupId)
         cleanupStaleTransfers()
         val missingAttachments = chatAttachments.missing(
@@ -315,8 +323,13 @@ class MeshSyncSession(
     private fun com.syncdroid.app.cloud.FolderKeyMaterial.shared() =
         com.syncdroid.shared.cloud.FolderKeyMaterial(folderId, keyId, bytes)
 
-    private suspend fun exchangeMetadata(connection: AuthenticatedPeerConnection): MeshReceiveResult {
-        val local = MeshWireCodec.encode(replication.export(groupId, groupName))
+    private suspend fun exchangeMetadata(
+        connection: AuthenticatedPeerConnection,
+        chatPlan: com.syncdroid.shared.protocol.ChatSendPlan,
+    ): MeshReceiveResult {
+        val local = MeshWireCodec.encode(replication.export(
+            groupId, groupName, chatPlan.afterLocalOrder, chatPlan.markOnceReceived.throughLocalOrder,
+        ))
         connection.send(MeshSessionCodec.encode(MeshSessionMessage.Metadata(local)))
         val remote = try {
             connection.receiveSession<MeshSessionMessage.Metadata>()
